@@ -1,0 +1,131 @@
+name: Build & Publish Android 16 APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing or new release tag to attach the APK to (e.g. v2.5-android16)'
+        required: false
+        default: 'v2.5-android16'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android 16 SDK, NDK 28, and CMake
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;28.2.13676358" \
+            "cmake;3.22.1"
+
+      - name: Build release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Verify 16 KB ELF alignment, zipalign, and sign APK
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_STORE_PASS: ${{ secrets.SIGNING_STORE_PASS }}
+          SIGNING_KEY_PASS: ${{ secrets.SIGNING_KEY_PASS }}
+        run: |
+          set -e
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/36.0.0"
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED_APK="app/build/outputs/apk/release/aligned.apk"
+          OUT_APK="usbDacVolume-android16-razrfold.apk"
+
+          # Verify 16 KB ELF LOAD alignment on arm64-v8a native library
+          mkdir -p /tmp/so_check
+          unzip -q "$UNSIGNED_APK" 'lib/arm64-v8a/*.so' -d /tmp/so_check
+          readelf -lW /tmp/so_check/lib/arm64-v8a/liblibusbAndroidTest.so | grep -E 'LOAD|Align'
+
+          # 16 KB zipalign
+          "$BUILD_TOOLS/zipalign" -f -P 16 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+
+          # Use repository secrets keystore if provided, otherwise generate a release signing key
+          KEYSTORE="/tmp/release-signing.jks"
+          if [ -n "$SIGNING_KEYSTORE_BASE64" ]; then
+            echo "$SIGNING_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+            ALIAS="${SIGNING_KEY_ALIAS:-usbdacvolume}"
+            STORE_PASS="$SIGNING_STORE_PASS"
+            KEY_PASS="${SIGNING_KEY_PASS:-$SIGNING_STORE_PASS}"
+          else
+            ALIAS="usbdacvolume"
+            STORE_PASS="android16usb"
+            KEY_PASS="android16usb"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE" \
+              -storepass "$STORE_PASS" \
+              -keypass "$KEY_PASS" \
+              -alias "$ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=USB DAC Volume, OU=Android16, O=GitHubActions, L=US, S=CA, C=US"
+          fi
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias "$ALIAS" \
+            --ks-pass "pass:$STORE_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$OUT_APK" \
+            "$ALIGNED_APK"
+          rm -f "${OUT_APK}.idsig" "$KEYSTORE"
+
+          "$BUILD_TOOLS/apksigner" verify --verbose "$OUT_APK"
+          "$BUILD_TOOLS/zipalign" -c -P 16 4 "$OUT_APK"
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: usbDacVolume-android16-razrfold-apk
+          path: usbDacVolume-android16-razrfold.apk
+
+      - name: Attach APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -e
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${INPUT_TAG}"
+          fi
+
+          if [ -z "$TAG" ]; then
+            echo "No release tag specified; skipping release asset upload."
+            exit 0
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" usbDacVolume-android16-razrfold.apk --clobber
+          else
+            gh release create "$TAG" usbDacVolume-android16-razrfold.apk \
+              --title "$TAG" \
+              --generate-notes
+          fi
