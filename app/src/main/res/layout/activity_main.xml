@@ -164,11 +164,18 @@
                         android:text="Close automatically after USB plug-in apply" />
 
                     <com.google.android.material.materialswitch.MaterialSwitch
+                        android:id="@+id/route_bounce_switch"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:text="Bounce audio route around USB access (Samsung fix)" />
+
+                    <com.google.android.material.materialswitch.MaterialSwitch
                         android:id="@+id/usb_reset_switch"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="4dp"
-                        android:text="Use USB Reset handoff (fixes silent audio on Samsung)" />
+                        android:text="Use USB Reset handoff (legacy fallback)" />
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 

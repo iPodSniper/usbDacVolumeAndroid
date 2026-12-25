@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <android/log.h>
+#include <dirent.h>
 #include <linux/usbdevice_fs.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -52,8 +54,59 @@ constexpr uint8_t REQ_CLASS_IFACE_OUT = 0x21;
 constexpr uint8_t REQ_CLASS_IFACE_IN = 0xA1;
 constexpr uint8_t REQ_CLASS_DEV_OUT = 0x20;
 constexpr uint8_t REQ_CLASS_DEV_IN = 0xA0;
+constexpr uint8_t REQ_CLASS_OTHER_OUT = 0x23;
+constexpr uint8_t REQ_CLASS_OTHER_IN = 0xA3;
 
 constexpr uint32_t USB_TIMEOUT_MS = 1000;
+
+std::string read_alsa_snapshot() {
+    std::ostringstream oss;
+    // 1. Try /proc/asound/cards
+    std::ifstream cards("/proc/asound/cards");
+    if (cards.is_open()) {
+        std::string line;
+        bool any = false;
+        oss << "cards[";
+        while (std::getline(cards, line)) {
+            if (!line.empty() && line.find("]: ") != std::string::npos) {
+                size_t start = line.find_first_not_of(" \t");
+                if (start != std::string::npos) {
+                    if (any) oss << " / ";
+                    oss << line.substr(start, std::min<size_t>(48, line.size() - start));
+                    any = true;
+                }
+            }
+        }
+        if (!any) oss << "empty";
+        oss << "]";
+    } else {
+        oss << "cards=err(" << errno << ")";
+    }
+
+    // 2. Try /sys/class/sound (lists cardN and pcmC*D*p even if /proc/asound is restricted)
+    DIR *dir = opendir("/sys/class/sound");
+    if (dir != nullptr) {
+        std::vector<std::string> entries;
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != nullptr) {
+            std::string name(ent->d_name);
+            if (name.rfind("card", 0) == 0 || name.rfind("pcmC", 0) == 0) {
+                entries.push_back(name);
+            }
+        }
+        closedir(dir);
+        std::sort(entries.begin(), entries.end());
+        oss << " sys[";
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (i > 0) oss << ",";
+            oss << entries[i];
+        }
+        oss << "]";
+    } else {
+        oss << " sys=err(" << errno << ")";
+    }
+    return oss.str();
+}
 
 uint16_t read_le16(const uint8_t *p) {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
@@ -560,14 +613,19 @@ Java_com_example_libusbAndroidTest_MainActivity_inspectNativeDevice(
     std::vector<uint8_t> rawBuf = get_raw_bytes(env, rawDescriptors);
     DacControlTarget target = discover_dac_target(fileDescriptor, rawBuf.data(), rawBuf.size());
 
-    // Try non-intrusive direct device-recipient GET_CUR (0xA0) without detaching kernel audio driver!
+    // Try non-intrusive direct GET_CUR (0xA0 Device, then 0xA3 Other) without detaching snd-usb-audio
     int16_t curQ8 = 0;
     bool gotDirect = false;
     uint8_t probeCh = target.channels.empty() ? 1 : target.channels.front();
-    if (query_current_volume(fileDescriptor, target, REQ_CLASS_DEV_IN, probeCh, curQ8)) {
+    const char *directSrc = "none";
+    if (query_current_volume(fileDescriptor, target, REQ_CLASS_DEV_IN, probeCh, curQ8)
+        || (probeCh != 0 && query_current_volume(fileDescriptor, target, REQ_CLASS_DEV_IN, 0, curQ8))) {
         gotDirect = true;
-    } else if (probeCh != 0 && query_current_volume(fileDescriptor, target, REQ_CLASS_DEV_IN, 0, curQ8)) {
+        directSrc = "0xA0";
+    } else if (query_current_volume(fileDescriptor, target, REQ_CLASS_OTHER_IN, probeCh, curQ8)
+               || (probeCh != 0 && query_current_volume(fileDescriptor, target, REQ_CLASS_OTHER_IN, 0, curQ8))) {
         gotDirect = true;
+        directSrc = "0xA3";
     }
 
     std::ostringstream oss;
@@ -575,7 +633,7 @@ Java_com_example_libusbAndroidTest_MainActivity_inspectNativeDevice(
         << "|FU " << static_cast<int>(target.featureUnitId) << " / IF " << target.acInterfaceNum
         << "|" << (gotDirect ? 1 : 0)
         << "|" << curQ8
-        << "|" << target.trace;
+        << "|" << target.trace << "; direct=" << directSrc << "; alsa=" << read_alsa_snapshot();
     return env->NewStringUTF(oss.str().c_str());
 }
 
@@ -602,12 +660,21 @@ Java_com_example_libusbAndroidTest_MainActivity_readNativeVolume(
     bool usedDirect = (got1 || got2 || got0);
 
     if (!usedDirect) {
+        got1 = query_current_volume(fileDescriptor, target, REQ_CLASS_OTHER_IN, 1, curCh1);
+        got2 = query_current_volume(fileDescriptor, target, REQ_CLASS_OTHER_IN, 2, curCh2);
+        got0 = query_current_volume(fileDescriptor, target, REQ_CLASS_OTHER_IN, 0, curCh0);
+        usedDirect = (got1 || got2 || got0);
+    }
+
+    if (!usedDirect) {
+        diag << "; alsaPre=" << read_alsa_snapshot();
         int rClaim = -1;
         detach_and_claim(fileDescriptor, target, rClaim, diag);
         got1 = query_current_volume(fileDescriptor, target, REQ_CLASS_IFACE_IN, 1, curCh1);
         got2 = query_current_volume(fileDescriptor, target, REQ_CLASS_IFACE_IN, 2, curCh2);
         got0 = query_current_volume(fileDescriptor, target, REQ_CLASS_IFACE_IN, 0, curCh0);
         release_and_reattach(fileDescriptor, target, rClaim, useUsbReset == JNI_TRUE, diag);
+        diag << "; alsaPost=" << read_alsa_snapshot();
     }
 
     diag << "; mode=" << (usedDirect ? "direct" : (useUsbReset == JNI_TRUE ? "reset" : "detach"))
@@ -662,11 +729,19 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
         hasBefore = true;
         beforeQ8 = directBefore;
         directOk = true;
-        diag << "; mode=direct before=" << beforeQ8;
+        diag << "; mode=direct(0xA0) before=" << beforeQ8;
+    } else if (query_current_volume(fileDescriptor, target, REQ_CLASS_OTHER_IN, probeCh, directBefore)) {
+        reqIn = REQ_CLASS_OTHER_IN;
+        reqOut = REQ_CLASS_OTHER_OUT;
+        hasBefore = true;
+        beforeQ8 = directBefore;
+        directOk = true;
+        diag << "; mode=direct(0xA3) before=" << beforeQ8;
     } else {
         reqIn = REQ_CLASS_IFACE_IN;
         reqOut = REQ_CLASS_IFACE_OUT;
         detached = true;
+        diag << "; alsaPre=" << read_alsa_snapshot();
         diag << "; mode=" << (useUsbReset == JNI_TRUE ? "reset" : "detach");
         detach_and_claim(fileDescriptor, target, rClaim, diag);
 
@@ -696,9 +771,7 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
     auto writeAllChannels = [&](uint8_t outType, int &okCount, int &lastErr, uint8_t &firstCh) {
         okCount = 0;
         lastErr = 0;
-        bool wroteMaster = false;
         for (uint8_t ch : target.channels) {
-            if (ch == 0) wroteMaster = true;
             int err = 0;
             int res = send_volume_set(fileDescriptor, target, outType, ch, desiredQ8, err);
             diag << "; set(0x" << std::hex << static_cast<int>(outType) << std::dec
@@ -710,16 +783,15 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
                 lastErr = err;
             }
         }
-        // Also attempt master channel 0 so it doesn't stay at -5120 on UAC3 BADD devices
-        if (!wroteMaster) {
+        if (okCount == 0) {
             int err = 0;
             int res = send_volume_set(fileDescriptor, target, outType, 0, desiredQ8, err);
             diag << "; set(0x" << std::hex << static_cast<int>(outType) << std::dec
                  << ",ch0)=" << res << "(e=" << err << ")";
             if (res >= 0) {
-                if (okCount == 0) firstCh = 0;
+                firstCh = 0;
                 ++okCount;
-            } else if (okCount == 0) {
+            } else {
                 lastErr = err;
             }
         }
@@ -734,7 +806,7 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
         reqIn = REQ_CLASS_IFACE_IN;
         reqOut = REQ_CLASS_IFACE_OUT;
         detached = true;
-        diag << "; directWriteFailed->detach";
+        diag << "; directWriteFailed->detach; alsaPre=" << read_alsa_snapshot();
         detach_and_claim(fileDescriptor, target, rClaim, diag);
         writeAllChannels(reqOut, successCount, lastErrno, firstSucceededCh);
     }
@@ -752,6 +824,7 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
 
     if (detached) {
         release_and_reattach(fileDescriptor, target, rClaim, useUsbReset == JNI_TRUE, diag);
+        diag << "; alsaPost=" << read_alsa_snapshot();
     }
 
     LOGI("Apply result: success=%d, %s", successCount, diag.str().c_str());
