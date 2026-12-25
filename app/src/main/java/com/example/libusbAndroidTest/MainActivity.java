@@ -164,7 +164,7 @@ public class MainActivity extends AppCompatActivity {
 
         setupUiControls();
         showLastCrashIfAny();
-        appendDiag("App v2.5-android16 (Max Boost 007F) | Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ") | " + Build.MODEL);
+        appendDiag("App v2.6 (Max Boost 007F) | Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ") | " + Build.MODEL);
         if (!ensureNativeLoaded()) {
             appendDiag("NATIVE LOAD FAILED: " + nativeLoadError);
             updateStatus("Error: Native library failed to load");
@@ -491,7 +491,17 @@ public class MainActivity extends AppCompatActivity {
                     }
 
                     if (shouldAutoApply) {
-                        applyMaxBoostToDevice(device, shouldAutoClose);
+                        if (launchedFromUsbAttach) {
+                            updateStatus("Status: Settling USB audio before applying…");
+                            binding.getRoot().postDelayed(() -> {
+                                if (!isFinishing() && !isDestroyed() && currentDevice != null
+                                        && currentDevice.getDeviceId() == device.getDeviceId()) {
+                                    applyMaxBoostToDevice(device, shouldAutoClose);
+                                }
+                            }, 400);
+                        } else {
+                            applyMaxBoostToDevice(device, shouldAutoClose);
+                        }
                     }
                 } else {
                     String errMsg = parts.length >= 2 ? parts[1] : finalInspect;

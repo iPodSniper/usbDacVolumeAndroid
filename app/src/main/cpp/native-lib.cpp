@@ -431,12 +431,18 @@ int send_volume_set(int fd, const DacControlTarget &target, uint8_t reqOut,
 }
 
 bool try_unmute(int fd, const DacControlTarget &target, uint8_t reqOut) {
-    uint16_t wValue = static_cast<uint16_t>((FU_MUTE_CONTROL << 8) | 0);
     uint16_t wIndex = static_cast<uint16_t>((target.featureUnitId << 8) | (target.acInterfaceNum & 0xFF));
     uint8_t req = (target.protocol == UAC_PROTO_1) ? UAC1_SET_CUR : UAC2_CS_CUR;
-    uint8_t unmute = 0;
-    int err = 0;
-    return usb_control_transfer(fd, reqOut, req, wValue, wIndex, &unmute, 1, err) == 1;
+    bool any = false;
+    for (uint8_t ch : {uint8_t(0), uint8_t(1), uint8_t(2)}) {
+        uint16_t wValue = static_cast<uint16_t>((FU_MUTE_CONTROL << 8) | ch);
+        uint8_t unmute = 0;
+        int err = 0;
+        if (usb_control_transfer(fd, reqOut, req, wValue, wIndex, &unmute, 1, err) == 1) {
+            any = true;
+        }
+    }
+    return any;
 }
 
 void detach_and_claim(int fd, const DacControlTarget &target, int &rClaimOut, std::ostringstream &diag) {
@@ -461,6 +467,12 @@ void release_and_reattach(int fd, const DacControlTarget &target, int rClaim, st
         int rRel = ioctl(fd, USBDEVFS_RELEASEINTERFACE, &acIf);
         diag << "; rel=" << rRel;
     }
+
+    // Give the kernel and Android UsbAlsaManager / Audio HAL time to finish tearing down
+    // the detached ALSA card before re-probing it. Without this pause, detach and re-attach
+    // occur within ~2ms and AudioFlinger on Samsung / Android 17 can process REMOVE after ADD,
+    // leaving the DAC silent until re-applied.
+    usleep(150000);
 
     struct usbdevfs_ioctl connCmd{};
     connCmd.ifno = target.acInterfaceNum;
