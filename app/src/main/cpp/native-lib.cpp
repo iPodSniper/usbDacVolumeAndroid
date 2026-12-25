@@ -1,6 +1,5 @@
 #include <jni.h>
 #include <android/log.h>
-#include <dirent.h>
 #include <linux/usbdevice_fs.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -10,7 +9,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -54,59 +52,8 @@ constexpr uint8_t REQ_CLASS_IFACE_OUT = 0x21;
 constexpr uint8_t REQ_CLASS_IFACE_IN = 0xA1;
 constexpr uint8_t REQ_CLASS_DEV_OUT = 0x20;
 constexpr uint8_t REQ_CLASS_DEV_IN = 0xA0;
-constexpr uint8_t REQ_CLASS_OTHER_OUT = 0x23;
-constexpr uint8_t REQ_CLASS_OTHER_IN = 0xA3;
 
 constexpr uint32_t USB_TIMEOUT_MS = 1000;
-
-std::string read_alsa_snapshot() {
-    std::ostringstream oss;
-    // 1. Try /proc/asound/cards
-    std::ifstream cards("/proc/asound/cards");
-    if (cards.is_open()) {
-        std::string line;
-        bool any = false;
-        oss << "cards[";
-        while (std::getline(cards, line)) {
-            if (!line.empty() && line.find("]: ") != std::string::npos) {
-                size_t start = line.find_first_not_of(" \t");
-                if (start != std::string::npos) {
-                    if (any) oss << " / ";
-                    oss << line.substr(start, std::min<size_t>(48, line.size() - start));
-                    any = true;
-                }
-            }
-        }
-        if (!any) oss << "empty";
-        oss << "]";
-    } else {
-        oss << "cards=err(" << errno << ")";
-    }
-
-    // 2. Try /sys/class/sound (lists cardN and pcmC*D*p even if /proc/asound is restricted)
-    DIR *dir = opendir("/sys/class/sound");
-    if (dir != nullptr) {
-        std::vector<std::string> entries;
-        struct dirent *ent;
-        while ((ent = readdir(dir)) != nullptr) {
-            std::string name(ent->d_name);
-            if (name.rfind("card", 0) == 0 || name.rfind("pcmC", 0) == 0) {
-                entries.push_back(name);
-            }
-        }
-        closedir(dir);
-        std::sort(entries.begin(), entries.end());
-        oss << " sys[";
-        for (size_t i = 0; i < entries.size(); ++i) {
-            if (i > 0) oss << ",";
-            oss << entries[i];
-        }
-        oss << "]";
-    } else {
-        oss << " sys=err(" << errno << ")";
-    }
-    return oss.str();
-}
 
 uint16_t read_le16(const uint8_t *p) {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
@@ -484,18 +431,12 @@ int send_volume_set(int fd, const DacControlTarget &target, uint8_t reqOut,
 }
 
 bool try_unmute(int fd, const DacControlTarget &target, uint8_t reqOut) {
+    uint16_t wValue = static_cast<uint16_t>((FU_MUTE_CONTROL << 8) | 0);
     uint16_t wIndex = static_cast<uint16_t>((target.featureUnitId << 8) | (target.acInterfaceNum & 0xFF));
     uint8_t req = (target.protocol == UAC_PROTO_1) ? UAC1_SET_CUR : UAC2_CS_CUR;
-    bool any = false;
-    for (uint8_t ch : {uint8_t(0), uint8_t(1), uint8_t(2)}) {
-        uint16_t wValue = static_cast<uint16_t>((FU_MUTE_CONTROL << 8) | ch);
-        uint8_t unmute = 0;
-        int err = 0;
-        if (usb_control_transfer(fd, reqOut, req, wValue, wIndex, &unmute, 1, err) == 1) {
-            any = true;
-        }
-    }
-    return any;
+    uint8_t unmute = 0;
+    int err = 0;
+    return usb_control_transfer(fd, reqOut, req, wValue, wIndex, &unmute, 1, err) == 1;
 }
 
 void detach_and_claim(int fd, const DacControlTarget &target, int &rClaimOut, std::ostringstream &diag) {
@@ -514,75 +455,38 @@ void detach_and_claim(int fd, const DacControlTarget &target, int &rClaimOut, st
     diag << "; claim(" << acIf << ")=" << rClaimOut << "(e=" << eClaim << ")";
 }
 
-void release_and_reattach(int fd, const DacControlTarget &target, int rClaim,
-                          bool useUsbReset, std::ostringstream &diag) {
+void release_and_reattach(int fd, const DacControlTarget &target, int rClaim, std::ostringstream &diag) {
     unsigned int acIf = static_cast<unsigned int>(target.acInterfaceNum);
     if (rClaim == 0) {
         int rRel = ioctl(fd, USBDEVFS_RELEASEINTERFACE, &acIf);
         diag << "; rel=" << rRel;
     }
 
-    if (useUsbReset) {
-        int rRst = ioctl(fd, USBDEVFS_RESET, nullptr);
-        int eRst = (rRst < 0) ? errno : 0;
-        diag << "; reset=" << rRst << "(e=" << eRst << ")";
+    struct usbdevfs_ioctl connCmd{};
+    connCmd.ifno = target.acInterfaceNum;
+    connCmd.ioctl_code = USBDEVFS_CONNECT;
+    connCmd.data = nullptr;
+    int rConn = ioctl(fd, USBDEVFS_IOCTL, &connCmd);
+    int eConn = (rConn < 0) ? errno : 0;
+    diag << "; conn(" << target.acInterfaceNum << ")=" << rConn << "(e=" << eConn << ")";
 
-        usleep(350000);
-
-        struct usbdevfs_getdriver drv{};
-        drv.interface = acIf;
-        if (ioctl(fd, USBDEVFS_GETDRIVER, &drv) < 0 && errno == ENODATA) {
-            struct usbdevfs_ioctl connCmd{};
-            connCmd.ifno = target.acInterfaceNum;
-            connCmd.ioctl_code = USBDEVFS_CONNECT;
-            connCmd.data = nullptr;
-            int rConn = ioctl(fd, USBDEVFS_IOCTL, &connCmd);
-            int eConn = (rConn < 0) ? errno : 0;
-            diag << "; postRstConn(" << target.acInterfaceNum << ")=" << rConn << "(e=" << eConn << ")";
-        }
-    } else {
-        // Give Android's UsbAlsaManager / AudioFlinger enough time to process ALSA card removal
-        // before snd-usb-audio re-probes and creates the replacement card.
-        usleep(350000);
-
-        struct usbdevfs_ioctl connCmd{};
-        connCmd.ifno = target.acInterfaceNum;
-        connCmd.ioctl_code = USBDEVFS_CONNECT;
-        connCmd.data = nullptr;
-        int rConn = ioctl(fd, USBDEVFS_IOCTL, &connCmd);
-        int eConn = (rConn < 0) ? errno : 0;
-        diag << "; conn(" << target.acInterfaceNum << ")=" << rConn << "(e=" << eConn << ")";
-
-        if (rConn < 0 && eConn != EBUSY) {
-            int rRst = ioctl(fd, USBDEVFS_RESET, nullptr);
-            diag << "; fallbackReset=" << rRst;
-        }
-    }
-
-    // Ensure every audio interface has a kernel driver bound and log final driver state
     for (int ifno : target.allAudioInterfaces) {
+        if (ifno == target.acInterfaceNum) continue;
         struct usbdevfs_getdriver drv{};
         drv.interface = static_cast<unsigned int>(ifno);
-        int rGet = ioctl(fd, USBDEVFS_GETDRIVER, &drv);
-        if (rGet == 0) {
-            diag << "; drv" << ifno << "=" << drv.driver;
-        } else if (errno == ENODATA) {
+        if (ioctl(fd, USBDEVFS_GETDRIVER, &drv) < 0 && errno == ENODATA) {
             struct usbdevfs_ioctl subCmd{};
             subCmd.ifno = ifno;
             subCmd.ioctl_code = USBDEVFS_CONNECT;
             subCmd.data = nullptr;
             int rSub = ioctl(fd, USBDEVFS_IOCTL, &subCmd);
             diag << "; conn(" << ifno << ")=" << rSub;
-            std::memset(&drv, 0, sizeof(drv));
-            drv.interface = static_cast<unsigned int>(ifno);
-            if (ioctl(fd, USBDEVFS_GETDRIVER, &drv) == 0) {
-                diag << "; drv" << ifno << "=" << drv.driver;
-            } else {
-                diag << "; drv" << ifno << "=none(" << errno << ")";
-            }
-        } else {
-            diag << "; drv" << ifno << "=err(" << errno << ")";
         }
+    }
+
+    if (rConn < 0 && eConn != EBUSY) {
+        int rRst = ioctl(fd, USBDEVFS_RESET, nullptr);
+        diag << "; reset=" << rRst;
     }
 }
 
@@ -613,19 +517,14 @@ Java_com_example_libusbAndroidTest_MainActivity_inspectNativeDevice(
     std::vector<uint8_t> rawBuf = get_raw_bytes(env, rawDescriptors);
     DacControlTarget target = discover_dac_target(fileDescriptor, rawBuf.data(), rawBuf.size());
 
-    // Try non-intrusive direct GET_CUR (0xA0 Device, then 0xA3 Other) without detaching snd-usb-audio
+    // Try non-intrusive direct device-recipient GET_CUR (0xA0) without detaching kernel audio driver!
     int16_t curQ8 = 0;
     bool gotDirect = false;
     uint8_t probeCh = target.channels.empty() ? 1 : target.channels.front();
-    const char *directSrc = "none";
-    if (query_current_volume(fileDescriptor, target, REQ_CLASS_DEV_IN, probeCh, curQ8)
-        || (probeCh != 0 && query_current_volume(fileDescriptor, target, REQ_CLASS_DEV_IN, 0, curQ8))) {
+    if (query_current_volume(fileDescriptor, target, REQ_CLASS_DEV_IN, probeCh, curQ8)) {
         gotDirect = true;
-        directSrc = "0xA0";
-    } else if (query_current_volume(fileDescriptor, target, REQ_CLASS_OTHER_IN, probeCh, curQ8)
-               || (probeCh != 0 && query_current_volume(fileDescriptor, target, REQ_CLASS_OTHER_IN, 0, curQ8))) {
+    } else if (probeCh != 0 && query_current_volume(fileDescriptor, target, REQ_CLASS_DEV_IN, 0, curQ8)) {
         gotDirect = true;
-        directSrc = "0xA3";
     }
 
     std::ostringstream oss;
@@ -633,7 +532,7 @@ Java_com_example_libusbAndroidTest_MainActivity_inspectNativeDevice(
         << "|FU " << static_cast<int>(target.featureUnitId) << " / IF " << target.acInterfaceNum
         << "|" << (gotDirect ? 1 : 0)
         << "|" << curQ8
-        << "|" << target.trace << "; direct=" << directSrc << "; alsa=" << read_alsa_snapshot();
+        << "|" << target.trace;
     return env->NewStringUTF(oss.str().c_str());
 }
 
@@ -642,8 +541,7 @@ Java_com_example_libusbAndroidTest_MainActivity_readNativeVolume(
         JNIEnv *env,
         jobject /* this */,
         jint fileDescriptor,
-        jbyteArray rawDescriptors,
-        jboolean useUsbReset) {
+        jbyteArray rawDescriptors) {
     if (fileDescriptor < 0) {
         return env->NewStringUTF("ERR|Invalid USB file descriptor");
     }
@@ -653,6 +551,7 @@ Java_com_example_libusbAndroidTest_MainActivity_readNativeVolume(
     std::ostringstream diag;
     diag << target.trace;
 
+    uint8_t probeCh = target.channels.empty() ? 1 : target.channels.front();
     int16_t curCh1 = 0, curCh2 = 0, curCh0 = 0;
     bool got1 = query_current_volume(fileDescriptor, target, REQ_CLASS_DEV_IN, 1, curCh1);
     bool got2 = query_current_volume(fileDescriptor, target, REQ_CLASS_DEV_IN, 2, curCh2);
@@ -660,24 +559,15 @@ Java_com_example_libusbAndroidTest_MainActivity_readNativeVolume(
     bool usedDirect = (got1 || got2 || got0);
 
     if (!usedDirect) {
-        got1 = query_current_volume(fileDescriptor, target, REQ_CLASS_OTHER_IN, 1, curCh1);
-        got2 = query_current_volume(fileDescriptor, target, REQ_CLASS_OTHER_IN, 2, curCh2);
-        got0 = query_current_volume(fileDescriptor, target, REQ_CLASS_OTHER_IN, 0, curCh0);
-        usedDirect = (got1 || got2 || got0);
-    }
-
-    if (!usedDirect) {
-        diag << "; alsaPre=" << read_alsa_snapshot();
         int rClaim = -1;
         detach_and_claim(fileDescriptor, target, rClaim, diag);
         got1 = query_current_volume(fileDescriptor, target, REQ_CLASS_IFACE_IN, 1, curCh1);
         got2 = query_current_volume(fileDescriptor, target, REQ_CLASS_IFACE_IN, 2, curCh2);
         got0 = query_current_volume(fileDescriptor, target, REQ_CLASS_IFACE_IN, 0, curCh0);
-        release_and_reattach(fileDescriptor, target, rClaim, useUsbReset == JNI_TRUE, diag);
-        diag << "; alsaPost=" << read_alsa_snapshot();
+        release_and_reattach(fileDescriptor, target, rClaim, diag);
     }
 
-    diag << "; mode=" << (usedDirect ? "direct" : (useUsbReset == JNI_TRUE ? "reset" : "detach"))
+    diag << "; mode=" << (usedDirect ? "direct" : "detach")
          << " ch1=" << (got1 ? std::to_string(curCh1) : "n/a")
          << " ch2=" << (got2 ? std::to_string(curCh2) : "n/a")
          << " ch0=" << (got0 ? std::to_string(curCh0) : "n/a");
@@ -688,7 +578,7 @@ Java_com_example_libusbAndroidTest_MainActivity_readNativeVolume(
 
     int16_t shown = got1 ? curCh1 : (got2 ? curCh2 : curCh0);
     std::ostringstream oss;
-    oss << "OK|" << shown << "|" << (usedDirect ? "direct" : (useUsbReset == JNI_TRUE ? "reset" : "detach"))
+    oss << "OK|" << shown << "|" << (usedDirect ? "direct" : "detach")
         << "|" << target.uacLabel << "|" << diag.str();
     return env->NewStringUTF(oss.str().c_str());
 }
@@ -699,8 +589,7 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
         jobject /* this */,
         jint fileDescriptor,
         jbyteArray rawDescriptors,
-        jint targetVolumeQ8,
-        jboolean useUsbReset) {
+        jint targetVolumeQ8) {
     if (fileDescriptor < 0) {
         return env->NewStringUTF("ERR|Invalid USB file descriptor");
     }
@@ -718,6 +607,9 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
     int16_t beforeQ8 = 0;
     bool hasBefore = false;
 
+    // Step A: Try "Direct" mode (bmRequestType = 0xA0 / 0x20, device recipient) FIRST!
+    // If accepted by the DAC, usbfs allows it WITHOUT detaching snd-usb-audio —
+    // zero audio dropout AND Android 16's Audio HAL never re-probes/overwrites the volume!
     bool directOk = false;
     uint8_t reqIn = REQ_CLASS_DEV_IN;
     uint8_t reqOut = REQ_CLASS_DEV_OUT;
@@ -729,20 +621,13 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
         hasBefore = true;
         beforeQ8 = directBefore;
         directOk = true;
-        diag << "; mode=direct(0xA0) before=" << beforeQ8;
-    } else if (query_current_volume(fileDescriptor, target, REQ_CLASS_OTHER_IN, probeCh, directBefore)) {
-        reqIn = REQ_CLASS_OTHER_IN;
-        reqOut = REQ_CLASS_OTHER_OUT;
-        hasBefore = true;
-        beforeQ8 = directBefore;
-        directOk = true;
-        diag << "; mode=direct(0xA3) before=" << beforeQ8;
+        diag << "; mode=direct before=" << beforeQ8;
     } else {
+        // Fall back to interface-recipient mode (0xA1 / 0x21) with clean driver detach/reattach
         reqIn = REQ_CLASS_IFACE_IN;
         reqOut = REQ_CLASS_IFACE_OUT;
         detached = true;
-        diag << "; alsaPre=" << read_alsa_snapshot();
-        diag << "; mode=" << (useUsbReset == JNI_TRUE ? "reset" : "detach");
+        diag << "; mode=detach";
         detach_and_claim(fileDescriptor, target, rClaim, diag);
 
         int16_t b1 = 0, b2 = 0, b0 = 0;
@@ -765,6 +650,8 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
     }
     diag << "; rng=" << (hasRange ? 1 : 0) << "[" << hwMin << "," << hwMax << "," << hwRes << "]";
 
+    // Do NOT clamp to hwMax (0 dB): some Apple USB-C dongles accept positive dB values
+    // (e.g. +15 dB / 0x000F or +127 dB / 0x007F) above the advertised CS_RANGE ceiling.
     int clampedInt = std::max<int>(-32768, std::min<int>(32767, targetVolumeQ8));
     int16_t desiredQ8 = static_cast<int16_t>(clampedInt);
 
@@ -802,11 +689,12 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
     uint8_t firstSucceededCh = 1;
     writeAllChannels(reqOut, successCount, lastErrno, firstSucceededCh);
 
+    // If direct mode read worked but write stalled, fall back to detach mode
     if (successCount == 0 && directOk && !detached) {
         reqIn = REQ_CLASS_IFACE_IN;
         reqOut = REQ_CLASS_IFACE_OUT;
         detached = true;
-        diag << "; directWriteFailed->detach; alsaPre=" << read_alsa_snapshot();
+        diag << "; directWriteFailed->detach";
         detach_and_claim(fileDescriptor, target, rClaim, diag);
         writeAllChannels(reqOut, successCount, lastErrno, firstSucceededCh);
     }
@@ -823,8 +711,7 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
     }
 
     if (detached) {
-        release_and_reattach(fileDescriptor, target, rClaim, useUsbReset == JNI_TRUE, diag);
-        diag << "; alsaPost=" << read_alsa_snapshot();
+        release_and_reattach(fileDescriptor, target, rClaim, diag);
     }
 
     LOGI("Apply result: success=%d, %s", successCount, diag.str().c_str());
@@ -837,7 +724,8 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
         return env->NewStringUTF(err.str().c_str());
     }
 
-    std::string modeStr = !detached ? "direct" : (useUsbReset == JNI_TRUE ? "reset" : "detach");
+    // Response format:
+    // OK|appliedQ8|verifiedQ8|hasReadback|hwMin|hwMax|hwRes|uacLabel|hasBefore|beforeQ8|mode|diag
     std::ostringstream oss;
     oss << "OK|" << desiredQ8
         << "|" << (hasReadback ? verifiedQ8 : desiredQ8)
@@ -848,7 +736,7 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
         << "|" << target.uacLabel
         << "|" << (hasBefore ? 1 : 0)
         << "|" << beforeQ8
-        << "|" << modeStr
+        << "|" << (detached ? "detach" : "direct")
         << "|" << diag.str();
     return env->NewStringUTF(oss.str().c_str());
 }

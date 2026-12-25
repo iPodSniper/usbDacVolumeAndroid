@@ -7,7 +7,7 @@ Unrooted Android app to unlock full hardware output (**Max Boost `007F`**) on th
 - **Direct Linux `usbfs` `ioctl()` engine (no `libusb` dependency):** Eliminates `libusb` netlink/SELinux crashes on Android 16 and supports **UAC 1.0**, **UAC 2.0**, and **UAC 3.0 BADD** (used by Android 16 on the Apple USB-C adapter).
 - **Direct no-detach mode & clean driver handoff:** Tries non-detaching control transfers first with zero audio dropout, falling back cleanly to interface detach/re-attach (`USBDEVFS_DISCONNECT` / `USBDEVFS_CONNECT`) without triggering a destructive USB bus reset.
 - **One-tap & automatic Max Boost (`007F`):** Removes the old hex/slider input and always applies Max Boost (`0x7F00` / LE `007F`), with optional automatic launch + apply + close on USB plug-in.
-- **Foldable Material 3 UI & Diagnostics:** Edge-to-edge layout adapted for both cover and unfolded inner displays, plus an on-screen Diagnostics Log with timestamps and one-tap copy.
+- **Foldable Material 3 UI & Diagnostics:** Edge-to-edge layout adapted for both cover and unfolded inner displays, plus an on-screen Diagnostics Log with one-tap copy.
 
 ## Usage
 1. Download and install `usbDacVolume.apk` from **Releases**.
