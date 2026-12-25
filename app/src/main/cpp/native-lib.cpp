@@ -470,13 +470,11 @@ void release_and_reattach(int fd, const DacControlTarget &target, int rClaim,
     }
 
     if (useUsbReset) {
-        // Samsung / MediaTek Audio HAL (e.g., Galaxy Tab S10 Ultra on Android 17) can stay
-        // silent after a bare USBDEVFS_CONNECT; USBDEVFS_RESET forces a clean bus/HAL rebind.
         int rRst = ioctl(fd, USBDEVFS_RESET, nullptr);
         int eRst = (rRst < 0) ? errno : 0;
         diag << "; reset=" << rRst << "(e=" << eRst << ")";
 
-        usleep(100000);
+        usleep(350000);
 
         struct usbdevfs_getdriver drv{};
         drv.interface = acIf;
@@ -488,40 +486,50 @@ void release_and_reattach(int fd, const DacControlTarget &target, int rClaim,
             int rConn = ioctl(fd, USBDEVFS_IOCTL, &connCmd);
             int eConn = (rConn < 0) ? errno : 0;
             diag << "; postRstConn(" << target.acInterfaceNum << ")=" << rConn << "(e=" << eConn << ")";
-        } else {
-            diag << "; drv0=" << drv.driver;
         }
-        return;
+    } else {
+        // Give Android's UsbAlsaManager / AudioFlinger enough time to process ALSA card removal
+        // before snd-usb-audio re-probes and creates the replacement card.
+        usleep(350000);
+
+        struct usbdevfs_ioctl connCmd{};
+        connCmd.ifno = target.acInterfaceNum;
+        connCmd.ioctl_code = USBDEVFS_CONNECT;
+        connCmd.data = nullptr;
+        int rConn = ioctl(fd, USBDEVFS_IOCTL, &connCmd);
+        int eConn = (rConn < 0) ? errno : 0;
+        diag << "; conn(" << target.acInterfaceNum << ")=" << rConn << "(e=" << eConn << ")";
+
+        if (rConn < 0 && eConn != EBUSY) {
+            int rRst = ioctl(fd, USBDEVFS_RESET, nullptr);
+            diag << "; fallbackReset=" << rRst;
+        }
     }
 
-    // Standard no-reset handoff (Motorola Razr Fold / Pixel): brief teardown pause then re-attach AC interface
-    usleep(150000);
-
-    struct usbdevfs_ioctl connCmd{};
-    connCmd.ifno = target.acInterfaceNum;
-    connCmd.ioctl_code = USBDEVFS_CONNECT;
-    connCmd.data = nullptr;
-    int rConn = ioctl(fd, USBDEVFS_IOCTL, &connCmd);
-    int eConn = (rConn < 0) ? errno : 0;
-    diag << "; conn(" << target.acInterfaceNum << ")=" << rConn << "(e=" << eConn << ")";
-
+    // Ensure every audio interface has a kernel driver bound and log final driver state
     for (int ifno : target.allAudioInterfaces) {
-        if (ifno == target.acInterfaceNum) continue;
         struct usbdevfs_getdriver drv{};
         drv.interface = static_cast<unsigned int>(ifno);
-        if (ioctl(fd, USBDEVFS_GETDRIVER, &drv) < 0 && errno == ENODATA) {
+        int rGet = ioctl(fd, USBDEVFS_GETDRIVER, &drv);
+        if (rGet == 0) {
+            diag << "; drv" << ifno << "=" << drv.driver;
+        } else if (errno == ENODATA) {
             struct usbdevfs_ioctl subCmd{};
             subCmd.ifno = ifno;
             subCmd.ioctl_code = USBDEVFS_CONNECT;
             subCmd.data = nullptr;
             int rSub = ioctl(fd, USBDEVFS_IOCTL, &subCmd);
             diag << "; conn(" << ifno << ")=" << rSub;
+            std::memset(&drv, 0, sizeof(drv));
+            drv.interface = static_cast<unsigned int>(ifno);
+            if (ioctl(fd, USBDEVFS_GETDRIVER, &drv) == 0) {
+                diag << "; drv" << ifno << "=" << drv.driver;
+            } else {
+                diag << "; drv" << ifno << "=none(" << errno << ")";
+            }
+        } else {
+            diag << "; drv" << ifno << "=err(" << errno << ")";
         }
-    }
-
-    if (rConn < 0 && eConn != EBUSY) {
-        int rRst = ioctl(fd, USBDEVFS_RESET, nullptr);
-        diag << "; fallbackReset=" << rRst;
     }
 }
 

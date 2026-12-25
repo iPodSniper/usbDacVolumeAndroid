@@ -15,8 +15,11 @@ import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
 import android.hardware.usb.UsbInterface;
 import android.hardware.usb.UsbManager;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.util.Log;
 import android.widget.Toast;
 
@@ -54,6 +57,13 @@ public class MainActivity extends AppCompatActivity {
     // Max Boost value: +127.0 dB = 0x7F00 (LE bytes 0x00, 0x7F -> hex "007F")
     private static final int MAX_BOOST_Q8 = 0x7F00;
 
+    // Wait for Android's UsbAlsaManager / AudioFlinger to bring up the USB audio output before
+    // detaching snd-usb-audio, then verify the output came back afterwards.
+    private static final long AUDIO_POLL_INTERVAL_MS = 200L;
+    private static final long AUDIO_POLL_MAX_WAIT_MS = 3000L;
+    private static final long AUDIO_EXTRA_SETTLE_MS = 800L;
+    private static final long POST_APPLY_VERIFY_MS = 900L;
+
     private static boolean nativeLoaded = false;
     private static String nativeLoadError = null;
 
@@ -75,15 +85,19 @@ public class MainActivity extends AppCompatActivity {
 
     private ActivityMainBinding binding;
     private UsbManager usbManager;
+    private AudioManager audioManager;
     private SharedPreferences prefs;
     private final ExecutorService usbExecutor = Executors.newSingleThreadExecutor();
     private final StringBuilder diagBuffer = new StringBuilder();
+    private final long startElapsedMs = SystemClock.elapsedRealtime();
 
     @Nullable
     private UsbDevice currentDevice;
     private boolean launchedFromUsbAttach = false;
     private boolean receiverRegistered = false;
     private boolean usbOpInFlight = false;
+    private boolean autoRecoveryAttempted = false;
+    private int attachGeneration = 0;
 
     private final BroadcastReceiver usbReceiver = new BroadcastReceiver() {
         @Override
@@ -109,6 +123,8 @@ public class MainActivity extends AppCompatActivity {
                             intent, UsbManager.EXTRA_DEVICE, UsbDevice.class);
                     if (detached != null && currentDevice != null
                             && detached.getDeviceId() == currentDevice.getDeviceId()) {
+                        attachGeneration++;
+                        autoRecoveryAttempted = false;
                         currentDevice = null;
                         binding.deviceNameText.setText("No USB DAC detected");
                         binding.deviceDetailsText.setText("USB DAC disconnected. Plug it back in to apply Max Boost.");
@@ -120,6 +136,11 @@ public class MainActivity extends AppCompatActivity {
                     UsbDevice attached = IntentCompat.getParcelableExtra(
                             intent, UsbManager.EXTRA_DEVICE, UsbDevice.class);
                     if (attached != null && isAudioDevice(attached)) {
+                        launchedFromUsbAttach = true;
+                        if (currentDevice == null || currentDevice.getDeviceId() != attached.getDeviceId()) {
+                            attachGeneration++;
+                            autoRecoveryAttempted = false;
+                        }
                         handleTargetDevice(attached);
                     }
                 }
@@ -162,10 +183,11 @@ public class MainActivity extends AppCompatActivity {
 
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
+        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
 
         setupUiControls();
         showLastCrashIfAny();
-        appendDiag("App v2.7 (Max Boost 007F) | Android " + Build.VERSION.RELEASE
+        appendDiag("App v2.8 (Max Boost 007F) | Android " + Build.VERSION.RELEASE
                 + " (API " + Build.VERSION.SDK_INT + ") | " + Build.MANUFACTURER + " " + Build.MODEL
                 + " | usbReset=" + binding.usbResetSwitch.isChecked());
         if (!ensureNativeLoaded()) {
@@ -228,16 +250,18 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void appendDiag(String line) {
-        Log.i(TAG, line);
+        long elapsedMs = SystemClock.elapsedRealtime() - startElapsedMs;
+        String stamped = String.format(Locale.US, "[+%dms] %s", elapsedMs, line);
+        Log.i(TAG, stamped);
         runOnUiThread(() -> {
             if (binding == null) return;
-            if (diagBuffer.length() > 4000) {
-                diagBuffer.delete(0, diagBuffer.length() - 2500);
+            if (diagBuffer.length() > 8000) {
+                diagBuffer.delete(0, diagBuffer.length() - 5500);
             }
             if (diagBuffer.length() > 0) {
                 diagBuffer.append('\n');
             }
-            diagBuffer.append(line);
+            diagBuffer.append(stamped);
             binding.diagLogText.setText(diagBuffer.toString());
         });
     }
@@ -254,11 +278,10 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void setupUiControls() {
-        boolean defaultUsbReset = "samsung".equalsIgnoreCase(Build.MANUFACTURER);
         binding.autoApplySwitch.setChecked(prefs.getBoolean(KEY_AUTO_APPLY, true));
         binding.quitAfterApplySwitch.setChecked(prefs.getBoolean(KEY_QUIT_AFTER_APPLY, false));
         binding.quitAfterApplySwitch.setEnabled(binding.autoApplySwitch.isChecked());
-        binding.usbResetSwitch.setChecked(prefs.getBoolean(KEY_USE_USB_RESET, defaultUsbReset));
+        binding.usbResetSwitch.setChecked(prefs.getBoolean(KEY_USE_USB_RESET, false));
 
         binding.applyButton.setEnabled(false);
         binding.applyButton.setOnClickListener(v -> {
@@ -266,7 +289,7 @@ public class MainActivity extends AppCompatActivity {
                 scanForUsbAudioDevices();
                 return;
             }
-            applyMaxBoostToDevice(currentDevice, false);
+            applyMaxBoostToDevice(currentDevice, false, false);
         });
 
         binding.rescanButton.setOnClickListener(v -> {
@@ -330,6 +353,10 @@ public class MainActivity extends AppCompatActivity {
                 UsbDevice attached = IntentCompat.getParcelableExtra(
                         intent, UsbManager.EXTRA_DEVICE, UsbDevice.class);
                 if (attached != null) {
+                    if (currentDevice == null || currentDevice.getDeviceId() != attached.getDeviceId()) {
+                        attachGeneration++;
+                        autoRecoveryAttempted = false;
+                    }
                     handleTargetDevice(attached);
                     return;
                 }
@@ -449,6 +476,7 @@ public class MainActivity extends AppCompatActivity {
 
         final boolean shouldAutoApply = binding.autoApplySwitch.isChecked();
         final boolean shouldAutoClose = launchedFromUsbAttach && binding.quitAfterApplySwitch.isChecked();
+        final int opGen = attachGeneration;
 
         usbExecutor.execute(() -> {
             UsbDeviceConnection connection = null;
@@ -500,15 +528,12 @@ public class MainActivity extends AppCompatActivity {
 
                     if (shouldAutoApply) {
                         if (launchedFromUsbAttach) {
-                            updateStatus("Status: Settling USB audio before applying…");
-                            binding.getRoot().postDelayed(() -> {
-                                if (!isFinishing() && !isDestroyed() && currentDevice != null
-                                        && currentDevice.getDeviceId() == device.getDeviceId()) {
-                                    applyMaxBoostToDevice(device, shouldAutoClose);
-                                }
-                            }, 400);
+                            appendDiag("Waiting for Android USB audio output (now: " + describeUsbAudioOutputs() + ")");
+                            updateStatus("Status: Waiting for Android USB audio…");
+                            waitForAudioOutputThenApply(device, shouldAutoClose, opGen, SystemClock.elapsedRealtime());
                         } else {
-                            applyMaxBoostToDevice(device, shouldAutoClose);
+                            appendDiag("Audio outputs before apply: " + describeUsbAudioOutputs());
+                            applyMaxBoostToDevice(device, shouldAutoClose, false);
                         }
                     }
                 } else {
@@ -521,6 +546,94 @@ public class MainActivity extends AppCompatActivity {
                 }
             });
         });
+    }
+
+    private void waitForAudioOutputThenApply(@NonNull UsbDevice device, boolean closeWhenDone, int gen, long waitStartMs) {
+        if (isFinishing() || isDestroyed() || gen != attachGeneration
+                || currentDevice == null || currentDevice.getDeviceId() != device.getDeviceId()) {
+            return;
+        }
+        long waitedMs = SystemClock.elapsedRealtime() - waitStartMs;
+        if (hasUsbAudioOutput()) {
+            appendDiag("USB audio output ready after " + waitedMs + "ms: " + describeUsbAudioOutputs()
+                    + "; settling " + AUDIO_EXTRA_SETTLE_MS + "ms");
+            updateStatus("Status: USB audio ready, settling…");
+            binding.getRoot().postDelayed(() -> {
+                if (!isFinishing() && !isDestroyed() && gen == attachGeneration
+                        && currentDevice != null && currentDevice.getDeviceId() == device.getDeviceId()) {
+                    applyMaxBoostToDevice(device, closeWhenDone, false);
+                }
+            }, AUDIO_EXTRA_SETTLE_MS);
+            return;
+        }
+        if (waitedMs < AUDIO_POLL_MAX_WAIT_MS) {
+            binding.getRoot().postDelayed(
+                    () -> waitForAudioOutputThenApply(device, closeWhenDone, gen, waitStartMs),
+                    AUDIO_POLL_INTERVAL_MS);
+        } else {
+            appendDiag("USB audio wait timed out after " + waitedMs + "ms (outputs=" + describeUsbAudioOutputs()
+                    + "); applying anyway");
+            applyMaxBoostToDevice(device, closeWhenDone, false);
+        }
+    }
+
+    private void schedulePostApplyAudioCheck(@NonNull UsbDevice device, boolean closeWhenDone, boolean wasRecovery, int gen) {
+        binding.getRoot().postDelayed(() -> {
+            if (isFinishing() || isDestroyed() || gen != attachGeneration
+                    || currentDevice == null || currentDevice.getDeviceId() != device.getDeviceId()) {
+                return;
+            }
+            boolean hasUsb = hasUsbAudioOutput();
+            appendDiag("Audio outputs after " + (wasRecovery ? "recovery" : "apply") + ": " + describeUsbAudioOutputs());
+            if (!hasUsb && !wasRecovery && !autoRecoveryAttempted) {
+                autoRecoveryAttempted = true;
+                appendDiag("USB audio output missing after apply — running automatic recovery pass");
+                updateStatus("Status: Re-initializing USB audio output…");
+                applyMaxBoostToDevice(device, closeWhenDone, true);
+                return;
+            }
+            if (closeWhenDone) {
+                finishAndRemoveTask();
+            }
+        }, POST_APPLY_VERIFY_MS);
+    }
+
+    private boolean hasUsbAudioOutput() {
+        if (audioManager == null) {
+            return false;
+        }
+        AudioDeviceInfo[] outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+        for (AudioDeviceInfo info : outputs) {
+            int type = info.getType();
+            if (type == AudioDeviceInfo.TYPE_USB_HEADSET || type == AudioDeviceInfo.TYPE_USB_DEVICE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private String describeUsbAudioOutputs() {
+        if (audioManager == null) {
+            return "audioMgr=null";
+        }
+        AudioDeviceInfo[] outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+        StringBuilder usbSb = new StringBuilder();
+        StringBuilder allSb = new StringBuilder();
+        for (AudioDeviceInfo info : outputs) {
+            int type = info.getType();
+            if (allSb.length() > 0) allSb.append(',');
+            allSb.append(type);
+            if (type == AudioDeviceInfo.TYPE_USB_HEADSET || type == AudioDeviceInfo.TYPE_USB_DEVICE) {
+                if (usbSb.length() > 0) usbSb.append(',');
+                String label = (type == AudioDeviceInfo.TYPE_USB_HEADSET) ? "USB_HEADSET" : "USB_DEVICE";
+                usbSb.append(label).append("(id=").append(info.getId()).append(',')
+                        .append(info.getProductName()).append(')');
+            }
+        }
+        if (usbSb.length() > 0) {
+            return usbSb.toString();
+        }
+        return "none(types=" + allSb + ")";
     }
 
     private void readVolumeFromDevice(@NonNull UsbDevice device) {
@@ -591,7 +704,7 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
-    private void applyMaxBoostToDevice(@NonNull UsbDevice device, boolean closeWhenDone) {
+    private void applyMaxBoostToDevice(@NonNull UsbDevice device, boolean closeWhenDone, boolean isRecovery) {
         if (usbOpInFlight) {
             return;
         }
@@ -607,8 +720,9 @@ public class MainActivity extends AppCompatActivity {
         usbOpInFlight = true;
         binding.applyButton.setEnabled(false);
         binding.readVolumeButton.setEnabled(false);
-        updateStatus("Status: Applying Max Boost (007F)…");
+        updateStatus(isRecovery ? "Status: Recovering USB audio (007F)…" : "Status: Applying Max Boost (007F)…");
         final boolean useUsbReset = binding.usbResetSwitch.isChecked();
+        final int opGen = attachGeneration;
 
         usbExecutor.execute(() -> {
             UsbDeviceConnection connection = null;
@@ -620,7 +734,9 @@ public class MainActivity extends AppCompatActivity {
                 } else {
                     int fd = connection.getFileDescriptor();
                     byte[] raw = connection.getRawDescriptors();
-                    appendDiag("Applying Max Boost (007F / targetQ8=" + MAX_BOOST_Q8 + ", reset=" + useUsbReset + ") fd=" + fd);
+                    appendDiag((isRecovery ? "Recovery: " : "")
+                            + "Applying Max Boost (007F / targetQ8=" + MAX_BOOST_Q8
+                            + ", reset=" + useUsbReset + ") fd=" + fd);
                     applyResult = applyNativeVolume(fd, raw, MAX_BOOST_Q8, useUsbReset);
                 }
             } catch (Throwable t) {
@@ -660,11 +776,11 @@ public class MainActivity extends AppCompatActivity {
                             : "Max Boost applied (007F)";
                     String msg = String.format(Locale.US, "%s%s (%s, %s)", beforePart, nowPart, uacLabel, mode);
                     updateStatus(msg);
-                    Toast.makeText(getApplicationContext(), "Max Boost applied!", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(getApplicationContext(),
+                            isRecovery ? "Max Boost applied (recovered)!" : "Max Boost applied!",
+                            Toast.LENGTH_SHORT).show();
 
-                    if (closeWhenDone) {
-                        finishAndRemoveTask();
-                    }
+                    schedulePostApplyAudioCheck(device, closeWhenDone, isRecovery, opGen);
                 } else {
                     String errMsg = parts.length >= 2 ? parts[1] : finalResult;
                     updateStatus("Error: " + errMsg);
