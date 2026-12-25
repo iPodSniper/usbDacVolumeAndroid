@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- specifying no attributes matches every device -->
-    <usb-device  />
+    <!-- Apple USB-C to 3.5mm Headphone Jack Adapter (VID 0x05AC, PID 0x110A) -->
+    <usb-device vendor-id="1452" product-id="4362" />
+    <!-- Any USB Audio Class device (matches Audio interfaces on UAC1/UAC2/UAC3 DACs) -->
+    <usb-device class="1" />
 </resources>

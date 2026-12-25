@@ -1,229 +1,694 @@
 package com.example.libusbAndroidTest;
 
-import androidx.appcompat.app.AppCompatActivity;
-import androidx.core.app.ActivityCompat;
-import androidx.core.content.ContextCompat;
-
 import android.Manifest;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.graphics.Color;
+import android.hardware.usb.UsbConstants;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
-import android.hardware.usb.UsbEndpoint;
 import android.hardware.usb.UsbInterface;
 import android.hardware.usb.UsbManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
-import android.view.View;
-import android.widget.Button;
-import android.widget.CheckBox;
-import android.widget.EditText;
-import android.widget.TextView;
 import android.widget.Toast;
+
+import androidx.activity.EdgeToEdge;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
+import androidx.core.content.IntentCompat;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 
 import com.example.libusbAndroidTest.databinding.ActivityMainBinding;
 
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.util.HashMap;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class MainActivity extends AppCompatActivity {
 
-    // Used to load the 'lib' library on application startup.
-    static {
-        System.loadLibrary("libusbAndroidTest");
+    private static final String TAG = "UsbDacVolume";
+    private static final String PREFS_NAME = "usbDacPrefs";
+    private static final String KEY_AUTO_APPLY = "autoApply";
+    private static final String KEY_QUIT_AFTER_APPLY = "quitAfterApply";
+    private static final String KEY_LAST_CRASH = "lastCrash";
+    private static final int REQUEST_RECORD_AUDIO = 1;
+    private static final int APPLE_VENDOR_ID = 0x05AC;
+
+    // Max Boost value: +127.0 dB = 0x7F00 (LE bytes 0x00, 0x7F -> hex "007F")
+    private static final int MAX_BOOST_Q8 = 0x7F00;
+
+    private static boolean nativeLoaded = false;
+    private static String nativeLoadError = null;
+
+    private static synchronized boolean ensureNativeLoaded() {
+        if (nativeLoaded) return true;
+        try {
+            System.loadLibrary("libusbAndroidTest");
+            nativeLoaded = true;
+            nativeLoadError = null;
+            return true;
+        } catch (Throwable t) {
+            nativeLoadError = t.getClass().getSimpleName() + ": " + t.getMessage();
+            Log.e(TAG, "Failed to load native library", t);
+            return false;
+        }
     }
+
+    private String actionUsbPermission;
 
     private ActivityMainBinding binding;
     private UsbManager usbManager;
+    private SharedPreferences prefs;
+    private final ExecutorService usbExecutor = Executors.newSingleThreadExecutor();
+    private final StringBuilder diagBuffer = new StringBuilder();
 
-    private TextView tv;
-    private EditText volInput;
-
-    private CheckBox autoApply;
-    private CheckBox quitAfterApply;
-
-    private Button recordPermissionButton;
-
-    private int deviceDescriptor = -1;
-    private static String deviceName;
-
-    private static final String TAG = "USB DAC Volume Adjustment" ;
-    private static final String ACTION_USB_PERMISSION =
-            "com.android.example.USB_PERMISSION";
+    @Nullable
+    private UsbDevice currentDevice;
+    private boolean launchedFromUsbAttach = false;
+    private boolean receiverRegistered = false;
+    private boolean usbOpInFlight = false;
 
     private final BroadcastReceiver usbReceiver = new BroadcastReceiver() {
-
+        @Override
         public void onReceive(Context context, Intent intent) {
-            String action = intent.getAction();
-            if (ACTION_USB_PERMISSION.equals(action)) {
-                synchronized (this) {
-                    UsbDevice device = (UsbDevice)intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
-
-                    if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
-                        if(device != null){
-                            connectDevice(device);
-                        }
+            try {
+                if (intent == null || intent.getAction() == null) {
+                    return;
+                }
+                String action = intent.getAction();
+                appendDiag("Broadcast: " + action);
+                if (actionUsbPermission.equals(action)) {
+                    UsbDevice device = IntentCompat.getParcelableExtra(
+                            intent, UsbManager.EXTRA_DEVICE, UsbDevice.class);
+                    boolean granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
+                    appendDiag("USB perm result: granted=" + granted + " dev=" + (device != null ? device.getDeviceName() : "null"));
+                    if (granted && device != null) {
+                        onUsbDeviceReady(device);
+                    } else {
+                        updateStatus("Status: USB permission denied");
                     }
-                    else {
-                        Log.d(TAG, "permission denied for device " + device);
+                } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
+                    UsbDevice detached = IntentCompat.getParcelableExtra(
+                            intent, UsbManager.EXTRA_DEVICE, UsbDevice.class);
+                    if (detached != null && currentDevice != null
+                            && detached.getDeviceId() == currentDevice.getDeviceId()) {
+                        currentDevice = null;
+                        binding.deviceNameText.setText("No USB DAC detected");
+                        binding.deviceDetailsText.setText("USB DAC disconnected. Plug it back in to apply Max Boost.");
+                        updateStatus("Status: Disconnected");
+                        binding.applyButton.setEnabled(false);
+                        binding.readVolumeButton.setEnabled(false);
+                    }
+                } else if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
+                    UsbDevice attached = IntentCompat.getParcelableExtra(
+                            intent, UsbManager.EXTRA_DEVICE, UsbDevice.class);
+                    if (attached != null && isAudioDevice(attached)) {
+                        handleTargetDevice(attached);
                     }
                 }
+            } catch (Throwable t) {
+                logException("usbReceiver.onReceive", t);
             }
         }
     };
 
-    protected void connectDevice(UsbDevice device)
-    {
-        UsbInterface intf = device.getInterface(0);
-        UsbEndpoint endpoint = intf.getEndpoint(0);
-        UsbDeviceConnection connection = usbManager.openDevice(device);
-        connection.claimInterface(intf, true);
-        int fileDescriptor = connection.getFileDescriptor();
-
-        deviceName = initializeNativeDevice(fileDescriptor);
-        deviceDescriptor = fileDescriptor;
-
-        if(autoApply.isChecked() && quitAfterApply.isChecked()){
-            setDeviceVolume(fileDescriptor);
-            finishAndRemoveTask();
-        }
-    }
-
-    protected void checkUsbDevices()
-    {
-        PendingIntent permissionIntent = PendingIntent.getBroadcast(this, 0, new Intent(ACTION_USB_PERMISSION), 0);
-
-        HashMap<String, UsbDevice> deviceList = usbManager.getDeviceList();
-        for (UsbDevice device : deviceList.values()) {
-            if(usbManager.hasPermission(device))
-            {
-                connectDevice(device);
-            }
-            else {
-                usbManager.requestPermission(device, permissionIntent);
-            }
-        }
-    }
+    public native String inspectNativeDevice(int fileDescriptor, byte[] rawDescriptors);
+    public native String readNativeVolume(int fileDescriptor, byte[] rawDescriptors);
+    public native String applyNativeVolume(int fileDescriptor, byte[] rawDescriptors, int targetVolumeQ8);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        installCrashRecorder();
+        EdgeToEdge.enable(this);
         super.onCreate(savedInstanceState);
+
+        actionUsbPermission = getPackageName() + ".USB_PERMISSION";
 
         binding = ActivityMainBinding.inflate(getLayoutInflater());
         setContentView(binding.getRoot());
-        tv = binding.sampleText;
-        volInput = binding.volume;
-        autoApply = binding.autoApply;
-        quitAfterApply = binding.quitAfterApply;
-        recordPermissionButton = binding.recordPermissionButton;
 
-        SharedPreferences settings = getApplicationContext().getSharedPreferences("myPrefs", 0);
-        volInput.setText(settings.getString("volume", "0000"));
-        autoApply.setChecked(settings.getBoolean("autoApply", false));
-        quitAfterApply.setChecked(settings.getBoolean("quitAfterApply", false));
+        // Android 16 edge-to-edge + Motorola Razr Fold cutout / taskbar / system bar insets
+        final int baseLeft = binding.contentHost.getPaddingLeft();
+        final int baseTop = binding.contentHost.getPaddingTop();
+        final int baseRight = binding.contentHost.getPaddingRight();
+        final int baseBottom = binding.contentHost.getPaddingBottom();
+        ViewCompat.setOnApplyWindowInsetsListener(binding.contentHost, (view, windowInsets) -> {
+            Insets bars = windowInsets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            view.setPadding(
+                    baseLeft + bars.left,
+                    baseTop + bars.top,
+                    baseRight + bars.right,
+                    baseBottom + bars.bottom);
+            return windowInsets;
+        });
 
-        if (ContextCompat.checkSelfPermission(this,
-                Manifest.permission.RECORD_AUDIO)
-                == PackageManager.PERMISSION_GRANTED) {
-                recordPermissionButton.setEnabled(false);
-        }
-
-        // Initialize UsbManager
+        prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
 
-        // Initialize the receiver for getting the device permission
-        IntentFilter filter = new IntentFilter(ACTION_USB_PERMISSION);
-        registerReceiver(usbReceiver, filter);
-
-        checkUsbDevices();
-    }
-
-    public void applyButtonPressed(View view){
-        String volume = volInput.getText().toString();
-
-        if(deviceDescriptor < 0){
-            tv.setBackgroundColor(Color.RED);
-            return;
+        setupUiControls();
+        showLastCrashIfAny();
+        appendDiag("App v2.5-android16 (Max Boost 007F) | Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ") | " + Build.MODEL);
+        if (!ensureNativeLoaded()) {
+            appendDiag("NATIVE LOAD FAILED: " + nativeLoadError);
+            updateStatus("Error: Native library failed to load");
+        } else {
+            appendDiag("Native usbfs ioctl library loaded OK");
         }
 
-        try {
-            setDeviceVolume(deviceDescriptor);
-            volInput.setBackgroundColor(Color.TRANSPARENT);
-        } catch (IllegalArgumentException e){
-            volInput.setText("");
-            volInput.setBackgroundColor(Color.RED);
-            return;
-        }
-
-        SharedPreferences settings = getApplicationContext().getSharedPreferences("myPrefs", 0);
-        if(!settings.getString("volume", "").equals(volume)) {
-            SharedPreferences.Editor editor = settings.edit();
-            editor.putString("volume", volume);
-            editor.apply();
-        }
-    }
-    public void autoApplyCheckboxPressed(View view){
-        SharedPreferences settings = getApplicationContext().getSharedPreferences("myPrefs", 0);
-        SharedPreferences.Editor editor = settings.edit();
-        editor.putBoolean("autoApply", autoApply.isChecked());
-        editor.apply();
-    }
-
-    public void quitAfterApplyCheckboxPressed(View view){
-        SharedPreferences settings = getApplicationContext().getSharedPreferences("myPrefs", 0);
-        SharedPreferences.Editor editor = settings.edit();
-        editor.putBoolean("quitAfterApply", quitAfterApply.isChecked());
-        editor.apply();
-    }
-
-    public static byte[] hexStringToByteArray(String s) {
-        int len = s.length();
-        byte[] data = new byte[len / 2];
-        for (int i = 0; i < len; i += 2) {
-            data[i / 2] = (byte) ((Character.digit(s.charAt(i), 16) << 4)
-                    + Character.digit(s.charAt(i+1), 16));
-        }
-        return data;
-    }
-
-    /**
-     * A native method that is implemented by the 'lib' native library,
-     * which is packaged with this application.
-     */
-    public native String initializeNativeDevice(int fileDescriptor);
-    public native void setDeviceVolume(int fileDescriptor, byte[] volume);
-
-    public void setDeviceVolume(int fileDescriptor){
-        String volume = volInput.getText().toString();
-
-        if(!volume.matches("[0-9A-Fa-f]{4}")){
-            throw new IllegalArgumentException();
-        }
-
-        setDeviceVolume(fileDescriptor, hexStringToByteArray(volume));
-        Toast.makeText(getApplicationContext(), "Volume set for DAC!", Toast.LENGTH_LONG).show();
-    }
-
-    // Trigger the permission popup
-
-    private final int CALLBACK_PERMISSION = 1;
-    public void recordPermissionButtonPressed(View view) {
-        ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.RECORD_AUDIO}, CALLBACK_PERMISSION);
+        registerUsbReceiver();
+        updateRecordPermissionUi();
+        handleLaunchIntent(getIntent());
     }
 
     @Override
-    public void onRequestPermissionsResult(int requestCode, String permissions[], int[] grantResults) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == CALLBACK_PERMISSION) {
-                if (grantResults.length > 0
-                        && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                    recordPermissionButton.setEnabled(false);
+    protected void onNewIntent(@NonNull Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        appendDiag("onNewIntent: " + intent.getAction());
+        handleLaunchIntent(intent);
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (receiverRegistered) {
+            try {
+                unregisterReceiver(usbReceiver);
+            } catch (IllegalArgumentException ignored) {
+            }
+            receiverRegistered = false;
+        }
+        usbExecutor.shutdownNow();
+    }
+
+    private void installCrashRecorder() {
+        final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {
+            try {
+                StringWriter sw = new StringWriter();
+                throwable.printStackTrace(new PrintWriter(sw));
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                        .edit()
+                        .putString(KEY_LAST_CRASH, "Thread " + thread.getName() + ":\n" + sw)
+                        .commit();
+            } catch (Throwable ignored) {
+            }
+            if (previous != null) {
+                previous.uncaughtException(thread, throwable);
+            }
+        });
+    }
+
+    private void showLastCrashIfAny() {
+        String lastCrash = prefs.getString(KEY_LAST_CRASH, null);
+        if (lastCrash != null && !lastCrash.isEmpty()) {
+            appendDiag("=== PREVIOUS CRASH ===\n" + lastCrash + "=== END ===");
+            prefs.edit().remove(KEY_LAST_CRASH).apply();
+        }
+    }
+
+    private void appendDiag(String line) {
+        Log.i(TAG, line);
+        runOnUiThread(() -> {
+            if (binding == null) return;
+            if (diagBuffer.length() > 4000) {
+                diagBuffer.delete(0, diagBuffer.length() - 2500);
+            }
+            if (diagBuffer.length() > 0) {
+                diagBuffer.append('\n');
+            }
+            diagBuffer.append(line);
+            binding.diagLogText.setText(diagBuffer.toString());
+        });
+    }
+
+    private void logException(String where, Throwable t) {
+        Log.e(TAG, "Error in " + where, t);
+        String msg = where + ": " + t.getClass().getSimpleName() + ": " + t.getMessage();
+        appendDiag("EXC " + msg);
+        runOnUiThread(() -> {
+            if (!isFinishing() && !isDestroyed()) {
+                updateStatus("Error: " + msg);
+            }
+        });
+    }
+
+    private void setupUiControls() {
+        binding.autoApplySwitch.setChecked(prefs.getBoolean(KEY_AUTO_APPLY, true));
+        binding.quitAfterApplySwitch.setChecked(prefs.getBoolean(KEY_QUIT_AFTER_APPLY, false));
+        binding.quitAfterApplySwitch.setEnabled(binding.autoApplySwitch.isChecked());
+
+        binding.applyButton.setEnabled(false);
+        binding.applyButton.setOnClickListener(v -> {
+            if (currentDevice == null) {
+                scanForUsbAudioDevices();
                 return;
+            }
+            applyMaxBoostToDevice(currentDevice, false);
+        });
+
+        binding.rescanButton.setOnClickListener(v -> {
+            launchedFromUsbAttach = false;
+            scanForUsbAudioDevices();
+        });
+
+        binding.readVolumeButton.setOnClickListener(v -> {
+            if (currentDevice == null) {
+                scanForUsbAudioDevices();
+                return;
+            }
+            readVolumeFromDevice(currentDevice);
+        });
+
+        binding.autoApplySwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            prefs.edit().putBoolean(KEY_AUTO_APPLY, isChecked).apply();
+            binding.quitAfterApplySwitch.setEnabled(isChecked);
+        });
+
+        binding.quitAfterApplySwitch.setOnCheckedChangeListener((buttonView, isChecked) ->
+                prefs.edit().putBoolean(KEY_QUIT_AFTER_APPLY, isChecked).apply());
+
+        binding.recordPermissionButton.setOnClickListener(v ->
+                ActivityCompat.requestPermissions(
+                        this,
+                        new String[]{Manifest.permission.RECORD_AUDIO},
+                        REQUEST_RECORD_AUDIO));
+
+        binding.copyLogButton.setOnClickListener(v -> {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("USB DAC Volume Log", diagBuffer.toString()));
+                Toast.makeText(getApplicationContext(), "Diagnostics copied", Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    private void registerUsbReceiver() {
+        try {
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(actionUsbPermission);
+            filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
+            filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
+            ContextCompat.registerReceiver(this, usbReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
+            receiverRegistered = true;
+        } catch (Throwable t) {
+            logException("registerUsbReceiver", t);
+        }
+    }
+
+    private void handleLaunchIntent(@Nullable Intent intent) {
+        try {
+            String action = intent != null ? intent.getAction() : "null";
+            appendDiag("Launch action: " + action);
+            if (intent != null && UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
+                launchedFromUsbAttach = true;
+                UsbDevice attached = IntentCompat.getParcelableExtra(
+                        intent, UsbManager.EXTRA_DEVICE, UsbDevice.class);
+                if (attached != null) {
+                    handleTargetDevice(attached);
+                    return;
+                }
+            } else {
+                launchedFromUsbAttach = false;
+            }
+            scanForUsbAudioDevices();
+        } catch (Throwable t) {
+            logException("handleLaunchIntent", t);
+        }
+    }
+
+    private void scanForUsbAudioDevices() {
+        try {
+            if (usbManager == null) {
+                updateStatus("Status: USB Host service unavailable");
+                return;
+            }
+            HashMap<String, UsbDevice> deviceList = usbManager.getDeviceList();
+            appendDiag("USB scan found " + deviceList.size() + " device(s)");
+            UsbDevice preferred = null;
+            for (UsbDevice device : deviceList.values()) {
+                appendDiag(String.format(Locale.US, "  dev %04X:%04X cls=%d ifs=%d name=%s",
+                        device.getVendorId(), device.getProductId(),
+                        device.getDeviceClass(), device.getInterfaceCount(),
+                        device.getProductName()));
+                if (device.getVendorId() == APPLE_VENDOR_ID && isAudioDevice(device)) {
+                    preferred = device;
+                    break;
+                }
+                if (preferred == null && isAudioDevice(device)) {
+                    preferred = device;
+                }
+            }
+
+            if (preferred != null) {
+                handleTargetDevice(preferred);
+            } else {
+                currentDevice = null;
+                binding.deviceNameText.setText("No USB DAC detected");
+                binding.deviceDetailsText.setText("Plug in your Apple USB-C adapter or USB audio DAC, then tap Scan.");
+                updateStatus("Status: Waiting for USB DAC");
+                binding.applyButton.setEnabled(false);
+                binding.readVolumeButton.setEnabled(false);
+            }
+        } catch (Throwable t) {
+            logException("scanForUsbAudioDevices", t);
+        }
+    }
+
+    private boolean isAudioDevice(@NonNull UsbDevice device) {
+        if (device.getDeviceClass() == UsbConstants.USB_CLASS_AUDIO) {
+            return true;
+        }
+        for (int i = 0; i < device.getInterfaceCount(); i++) {
+            UsbInterface intf = device.getInterface(i);
+            if (intf.getInterfaceClass() == UsbConstants.USB_CLASS_AUDIO) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void handleTargetDevice(@NonNull UsbDevice device) {
+        try {
+            currentDevice = device;
+            String displayName = device.getProductName() != null
+                    ? device.getProductName()
+                    : String.format(Locale.US, "USB DAC (%04X:%04X)", device.getVendorId(), device.getProductId());
+            binding.deviceNameText.setText(displayName);
+
+            boolean hasPerm = usbManager != null && usbManager.hasPermission(device);
+            boolean hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                    == PackageManager.PERMISSION_GRANTED;
+            appendDiag("Target: " + displayName + " hasUsbPerm=" + hasPerm + " hasMicPerm=" + hasMic);
+
+            if (hasPerm) {
+                onUsbDeviceReady(device);
+            } else {
+                updateStatus("Status: Requesting USB permission…");
+                requestUsbPermission(device);
+            }
+        } catch (Throwable t) {
+            logException("handleTargetDevice", t);
+        }
+    }
+
+    private void requestUsbPermission(@NonNull UsbDevice device) {
+        try {
+            Intent permissionIntent = new Intent(actionUsbPermission);
+            permissionIntent.setPackage(getPackageName());
+
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                flags |= PendingIntent.FLAG_MUTABLE;
+            }
+            PendingIntent pendingIntent = PendingIntent.getBroadcast(this, 0, permissionIntent, flags);
+            usbManager.requestPermission(device, pendingIntent);
+        } catch (Throwable t) {
+            logException("requestUsbPermission", t);
+        }
+    }
+
+    private void onUsbDeviceReady(@NonNull UsbDevice device) {
+        if (usbOpInFlight) {
+            return;
+        }
+        if (!ensureNativeLoaded()) {
+            updateStatus("Error: Native library failed: " + nativeLoadError);
+            return;
+        }
+        currentDevice = device;
+        usbOpInFlight = true;
+        binding.applyButton.setEnabled(false);
+        binding.readVolumeButton.setEnabled(false);
+        updateStatus("Status: Inspecting USB DAC…");
+
+        final boolean shouldAutoApply = binding.autoApplySwitch.isChecked();
+        final boolean shouldAutoClose = launchedFromUsbAttach && binding.quitAfterApplySwitch.isChecked();
+
+        usbExecutor.execute(() -> {
+            UsbDeviceConnection connection = null;
+            String inspectResult;
+            try {
+                connection = usbManager.openDevice(device);
+                if (connection == null) {
+                    inspectResult = "ERR|openDevice() returned null — grant Microphone permission and retry";
+                } else {
+                    int fd = connection.getFileDescriptor();
+                    byte[] raw = connection.getRawDescriptors();
+                    appendDiag("Inspecting fd=" + fd + " rawLen=" + (raw != null ? raw.length : 0));
+                    inspectResult = inspectNativeDevice(fd, raw);
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "USB inspect error", t);
+                inspectResult = "ERR|" + t.getClass().getSimpleName() + ": " + t.getMessage();
+            } finally {
+                if (connection != null) {
+                    try {
+                        connection.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+
+            final String finalInspect = inspectResult;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                usbOpInFlight = false;
+                appendDiag("Inspect -> " + finalInspect);
+                String[] parts = finalInspect.split("\\|");
+                if (parts.length >= 5 && "OK".equals(parts[0])) {
+                    String uacLabel = parts[1];
+                    String fuInfo = parts[2];
+                    boolean gotDirectVol = "1".equals(parts[3]);
+                    int curQ8 = parseIntSafe(parts[4], 0);
+                    binding.deviceDetailsText.setText(
+                            String.format(Locale.US, "VID:PID %04X:%04X  •  %s  •  %s",
+                                    device.getVendorId(), device.getProductId(), uacLabel, fuInfo));
+                    binding.applyButton.setEnabled(true);
+                    binding.readVolumeButton.setEnabled(true);
+                    if (gotDirectVol) {
+                        updateStatus(String.format(Locale.US, "Status: Connected (%s) • Current HW: %+.1f dB",
+                                uacLabel, curQ8 / 256.0f));
+                    } else {
+                        updateStatus("Status: Connected (" + uacLabel + ")");
+                    }
+
+                    if (shouldAutoApply) {
+                        applyMaxBoostToDevice(device, shouldAutoClose);
+                    }
+                } else {
+                    String errMsg = parts.length >= 2 ? parts[1] : finalInspect;
+                    binding.deviceDetailsText.setText(
+                            String.format(Locale.US, "VID:PID %04X:%04X", device.getVendorId(), device.getProductId()));
+                    updateStatus("Error: " + errMsg);
+                    binding.applyButton.setEnabled(true);
+                    binding.readVolumeButton.setEnabled(true);
+                }
+            });
+        });
+    }
+
+    private void readVolumeFromDevice(@NonNull UsbDevice device) {
+        if (usbOpInFlight) {
+            return;
+        }
+        if (!ensureNativeLoaded()) {
+            updateStatus("Error: Native library failed: " + nativeLoadError);
+            return;
+        }
+        if (usbManager == null || !usbManager.hasPermission(device)) {
+            requestUsbPermission(device);
+            return;
+        }
+
+        usbOpInFlight = true;
+        binding.applyButton.setEnabled(false);
+        binding.readVolumeButton.setEnabled(false);
+        updateStatus("Status: Reading current DAC volume…");
+
+        usbExecutor.execute(() -> {
+            UsbDeviceConnection connection = null;
+            String readResult;
+            try {
+                connection = usbManager.openDevice(device);
+                if (connection == null) {
+                    readResult = "ERR|openDevice() returned null";
+                } else {
+                    int fd = connection.getFileDescriptor();
+                    byte[] raw = connection.getRawDescriptors();
+                    readResult = readNativeVolume(fd, raw);
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "USB read error", t);
+                readResult = "ERR|" + t.getClass().getSimpleName() + ": " + t.getMessage();
+            } finally {
+                if (connection != null) {
+                    try {
+                        connection.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+
+            final String finalRead = readResult;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                usbOpInFlight = false;
+                binding.applyButton.setEnabled(true);
+                binding.readVolumeButton.setEnabled(true);
+                appendDiag("Read -> " + finalRead);
+
+                String[] parts = finalRead.split("\\|");
+                if (parts.length >= 4 && "OK".equals(parts[0])) {
+                    int curQ8 = parseIntSafe(parts[1], 0);
+                    String mode = parts[2];
+                    String uacLabel = parts[3];
+                    String msg = String.format(Locale.US, "Current HW volume: %+.1f dB (%s, %s)",
+                            curQ8 / 256.0f, uacLabel, mode);
+                    updateStatus(msg);
+                    Toast.makeText(getApplicationContext(), msg, Toast.LENGTH_SHORT).show();
+                } else {
+                    String errMsg = parts.length >= 2 ? parts[1] : finalRead;
+                    updateStatus("Error: " + errMsg);
+                }
+            });
+        });
+    }
+
+    private void applyMaxBoostToDevice(@NonNull UsbDevice device, boolean closeWhenDone) {
+        if (usbOpInFlight) {
+            return;
+        }
+        if (!ensureNativeLoaded()) {
+            updateStatus("Error: Native library failed: " + nativeLoadError);
+            return;
+        }
+        if (usbManager == null || !usbManager.hasPermission(device)) {
+            requestUsbPermission(device);
+            return;
+        }
+
+        usbOpInFlight = true;
+        binding.applyButton.setEnabled(false);
+        binding.readVolumeButton.setEnabled(false);
+        updateStatus("Status: Applying Max Boost (007F)…");
+
+        usbExecutor.execute(() -> {
+            UsbDeviceConnection connection = null;
+            String applyResult;
+            try {
+                connection = usbManager.openDevice(device);
+                if (connection == null) {
+                    applyResult = "ERR|openDevice() returned null — grant Microphone permission and retry";
+                } else {
+                    int fd = connection.getFileDescriptor();
+                    byte[] raw = connection.getRawDescriptors();
+                    appendDiag("Applying Max Boost (007F / targetQ8=" + MAX_BOOST_Q8 + ") fd=" + fd);
+                    applyResult = applyNativeVolume(fd, raw, MAX_BOOST_Q8);
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "USB apply error", t);
+                applyResult = "ERR|" + t.getClass().getSimpleName() + ": " + t.getMessage();
+            } finally {
+                if (connection != null) {
+                    try {
+                        connection.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+
+            final String finalResult = applyResult;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                usbOpInFlight = false;
+                binding.applyButton.setEnabled(true);
+                binding.readVolumeButton.setEnabled(true);
+                appendDiag("Apply -> " + finalResult);
+
+                String[] parts = finalResult.split("\\|");
+                if (parts.length >= 11 && "OK".equals(parts[0])) {
+                    int verifiedQ8 = parseIntSafe(parts[2], MAX_BOOST_Q8);
+                    boolean verified = "1".equals(parts[3]);
+                    String uacLabel = parts[7];
+                    boolean hasBefore = "1".equals(parts[8]);
+                    int beforeQ8 = parseIntSafe(parts[9], 0);
+                    String mode = parts[10];
+
+                    String beforePart = hasBefore
+                            ? String.format(Locale.US, "Before: %+.1f dB → ", beforeQ8 / 256.0f)
+                            : "";
+                    String nowPart = verified
+                            ? String.format(Locale.US, "Max Boost applied (DAC: %+.1f dB)", verifiedQ8 / 256.0f)
+                            : "Max Boost applied (007F)";
+                    String msg = String.format(Locale.US, "%s%s (%s, %s)", beforePart, nowPart, uacLabel, mode);
+                    updateStatus(msg);
+                    Toast.makeText(getApplicationContext(), "Max Boost applied!", Toast.LENGTH_SHORT).show();
+
+                    if (closeWhenDone) {
+                        finishAndRemoveTask();
+                    }
+                } else {
+                    String errMsg = parts.length >= 2 ? parts[1] : finalResult;
+                    updateStatus("Error: " + errMsg);
+                    Toast.makeText(getApplicationContext(), errMsg, Toast.LENGTH_LONG).show();
+                }
+            });
+        });
+    }
+
+    private int parseIntSafe(String s, int fallback) {
+        try {
+            return Integer.parseInt(s);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    private void updateStatus(String text) {
+        binding.statusText.setText(text);
+    }
+
+    private void updateRecordPermissionUi() {
+        boolean granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
+        if (granted) {
+            binding.recordPermissionButton.setEnabled(false);
+            binding.recordPermissionButton.setText("Microphone Permission Granted");
+            binding.recordPermissionStatus.setText(
+                    "Granted. Android will allow automatic launch when you plug in your Apple USB-C adapter. This app never records audio.");
+        } else {
+            binding.recordPermissionButton.setEnabled(true);
+            binding.recordPermissionButton.setText("Grant Microphone Permission");
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_RECORD_AUDIO) {
+            updateRecordPermissionUi();
+            boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            appendDiag("RECORD_AUDIO result: granted=" + granted);
+            if (granted) {
+                scanForUsbAudioDevices();
             }
         }
     }
