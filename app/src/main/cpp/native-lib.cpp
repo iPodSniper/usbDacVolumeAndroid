@@ -461,17 +461,40 @@ void detach_and_claim(int fd, const DacControlTarget &target, int &rClaimOut, st
     diag << "; claim(" << acIf << ")=" << rClaimOut << "(e=" << eClaim << ")";
 }
 
-void release_and_reattach(int fd, const DacControlTarget &target, int rClaim, std::ostringstream &diag) {
+void release_and_reattach(int fd, const DacControlTarget &target, int rClaim,
+                          bool useUsbReset, std::ostringstream &diag) {
     unsigned int acIf = static_cast<unsigned int>(target.acInterfaceNum);
     if (rClaim == 0) {
         int rRel = ioctl(fd, USBDEVFS_RELEASEINTERFACE, &acIf);
         diag << "; rel=" << rRel;
     }
 
-    // Give the kernel and Android UsbAlsaManager / Audio HAL time to finish tearing down
-    // the detached ALSA card before re-probing it. Without this pause, detach and re-attach
-    // occur within ~2ms and AudioFlinger on Samsung / Android 17 can process REMOVE after ADD,
-    // leaving the DAC silent until re-applied.
+    if (useUsbReset) {
+        // Samsung / MediaTek Audio HAL (e.g., Galaxy Tab S10 Ultra on Android 17) can stay
+        // silent after a bare USBDEVFS_CONNECT; USBDEVFS_RESET forces a clean bus/HAL rebind.
+        int rRst = ioctl(fd, USBDEVFS_RESET, nullptr);
+        int eRst = (rRst < 0) ? errno : 0;
+        diag << "; reset=" << rRst << "(e=" << eRst << ")";
+
+        usleep(100000);
+
+        struct usbdevfs_getdriver drv{};
+        drv.interface = acIf;
+        if (ioctl(fd, USBDEVFS_GETDRIVER, &drv) < 0 && errno == ENODATA) {
+            struct usbdevfs_ioctl connCmd{};
+            connCmd.ifno = target.acInterfaceNum;
+            connCmd.ioctl_code = USBDEVFS_CONNECT;
+            connCmd.data = nullptr;
+            int rConn = ioctl(fd, USBDEVFS_IOCTL, &connCmd);
+            int eConn = (rConn < 0) ? errno : 0;
+            diag << "; postRstConn(" << target.acInterfaceNum << ")=" << rConn << "(e=" << eConn << ")";
+        } else {
+            diag << "; drv0=" << drv.driver;
+        }
+        return;
+    }
+
+    // Standard no-reset handoff (Motorola Razr Fold / Pixel): brief teardown pause then re-attach AC interface
     usleep(150000);
 
     struct usbdevfs_ioctl connCmd{};
@@ -498,7 +521,7 @@ void release_and_reattach(int fd, const DacControlTarget &target, int rClaim, st
 
     if (rConn < 0 && eConn != EBUSY) {
         int rRst = ioctl(fd, USBDEVFS_RESET, nullptr);
-        diag << "; reset=" << rRst;
+        diag << "; fallbackReset=" << rRst;
     }
 }
 
@@ -553,7 +576,8 @@ Java_com_example_libusbAndroidTest_MainActivity_readNativeVolume(
         JNIEnv *env,
         jobject /* this */,
         jint fileDescriptor,
-        jbyteArray rawDescriptors) {
+        jbyteArray rawDescriptors,
+        jboolean useUsbReset) {
     if (fileDescriptor < 0) {
         return env->NewStringUTF("ERR|Invalid USB file descriptor");
     }
@@ -563,7 +587,6 @@ Java_com_example_libusbAndroidTest_MainActivity_readNativeVolume(
     std::ostringstream diag;
     diag << target.trace;
 
-    uint8_t probeCh = target.channels.empty() ? 1 : target.channels.front();
     int16_t curCh1 = 0, curCh2 = 0, curCh0 = 0;
     bool got1 = query_current_volume(fileDescriptor, target, REQ_CLASS_DEV_IN, 1, curCh1);
     bool got2 = query_current_volume(fileDescriptor, target, REQ_CLASS_DEV_IN, 2, curCh2);
@@ -576,10 +599,10 @@ Java_com_example_libusbAndroidTest_MainActivity_readNativeVolume(
         got1 = query_current_volume(fileDescriptor, target, REQ_CLASS_IFACE_IN, 1, curCh1);
         got2 = query_current_volume(fileDescriptor, target, REQ_CLASS_IFACE_IN, 2, curCh2);
         got0 = query_current_volume(fileDescriptor, target, REQ_CLASS_IFACE_IN, 0, curCh0);
-        release_and_reattach(fileDescriptor, target, rClaim, diag);
+        release_and_reattach(fileDescriptor, target, rClaim, useUsbReset == JNI_TRUE, diag);
     }
 
-    diag << "; mode=" << (usedDirect ? "direct" : "detach")
+    diag << "; mode=" << (usedDirect ? "direct" : (useUsbReset == JNI_TRUE ? "reset" : "detach"))
          << " ch1=" << (got1 ? std::to_string(curCh1) : "n/a")
          << " ch2=" << (got2 ? std::to_string(curCh2) : "n/a")
          << " ch0=" << (got0 ? std::to_string(curCh0) : "n/a");
@@ -590,7 +613,7 @@ Java_com_example_libusbAndroidTest_MainActivity_readNativeVolume(
 
     int16_t shown = got1 ? curCh1 : (got2 ? curCh2 : curCh0);
     std::ostringstream oss;
-    oss << "OK|" << shown << "|" << (usedDirect ? "direct" : "detach")
+    oss << "OK|" << shown << "|" << (usedDirect ? "direct" : (useUsbReset == JNI_TRUE ? "reset" : "detach"))
         << "|" << target.uacLabel << "|" << diag.str();
     return env->NewStringUTF(oss.str().c_str());
 }
@@ -601,7 +624,8 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
         jobject /* this */,
         jint fileDescriptor,
         jbyteArray rawDescriptors,
-        jint targetVolumeQ8) {
+        jint targetVolumeQ8,
+        jboolean useUsbReset) {
     if (fileDescriptor < 0) {
         return env->NewStringUTF("ERR|Invalid USB file descriptor");
     }
@@ -619,9 +643,6 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
     int16_t beforeQ8 = 0;
     bool hasBefore = false;
 
-    // Step A: Try "Direct" mode (bmRequestType = 0xA0 / 0x20, device recipient) FIRST!
-    // If accepted by the DAC, usbfs allows it WITHOUT detaching snd-usb-audio —
-    // zero audio dropout AND Android 16's Audio HAL never re-probes/overwrites the volume!
     bool directOk = false;
     uint8_t reqIn = REQ_CLASS_DEV_IN;
     uint8_t reqOut = REQ_CLASS_DEV_OUT;
@@ -635,11 +656,10 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
         directOk = true;
         diag << "; mode=direct before=" << beforeQ8;
     } else {
-        // Fall back to interface-recipient mode (0xA1 / 0x21) with clean driver detach/reattach
         reqIn = REQ_CLASS_IFACE_IN;
         reqOut = REQ_CLASS_IFACE_OUT;
         detached = true;
-        diag << "; mode=detach";
+        diag << "; mode=" << (useUsbReset == JNI_TRUE ? "reset" : "detach");
         detach_and_claim(fileDescriptor, target, rClaim, diag);
 
         int16_t b1 = 0, b2 = 0, b0 = 0;
@@ -662,15 +682,15 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
     }
     diag << "; rng=" << (hasRange ? 1 : 0) << "[" << hwMin << "," << hwMax << "," << hwRes << "]";
 
-    // Do NOT clamp to hwMax (0 dB): some Apple USB-C dongles accept positive dB values
-    // (e.g. +15 dB / 0x000F or +127 dB / 0x007F) above the advertised CS_RANGE ceiling.
     int clampedInt = std::max<int>(-32768, std::min<int>(32767, targetVolumeQ8));
     int16_t desiredQ8 = static_cast<int16_t>(clampedInt);
 
     auto writeAllChannels = [&](uint8_t outType, int &okCount, int &lastErr, uint8_t &firstCh) {
         okCount = 0;
         lastErr = 0;
+        bool wroteMaster = false;
         for (uint8_t ch : target.channels) {
+            if (ch == 0) wroteMaster = true;
             int err = 0;
             int res = send_volume_set(fileDescriptor, target, outType, ch, desiredQ8, err);
             diag << "; set(0x" << std::hex << static_cast<int>(outType) << std::dec
@@ -682,15 +702,16 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
                 lastErr = err;
             }
         }
-        if (okCount == 0) {
+        // Also attempt master channel 0 so it doesn't stay at -5120 on UAC3 BADD devices
+        if (!wroteMaster) {
             int err = 0;
             int res = send_volume_set(fileDescriptor, target, outType, 0, desiredQ8, err);
             diag << "; set(0x" << std::hex << static_cast<int>(outType) << std::dec
                  << ",ch0)=" << res << "(e=" << err << ")";
             if (res >= 0) {
-                firstCh = 0;
+                if (okCount == 0) firstCh = 0;
                 ++okCount;
-            } else {
+            } else if (okCount == 0) {
                 lastErr = err;
             }
         }
@@ -701,7 +722,6 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
     uint8_t firstSucceededCh = 1;
     writeAllChannels(reqOut, successCount, lastErrno, firstSucceededCh);
 
-    // If direct mode read worked but write stalled, fall back to detach mode
     if (successCount == 0 && directOk && !detached) {
         reqIn = REQ_CLASS_IFACE_IN;
         reqOut = REQ_CLASS_IFACE_OUT;
@@ -723,7 +743,7 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
     }
 
     if (detached) {
-        release_and_reattach(fileDescriptor, target, rClaim, diag);
+        release_and_reattach(fileDescriptor, target, rClaim, useUsbReset == JNI_TRUE, diag);
     }
 
     LOGI("Apply result: success=%d, %s", successCount, diag.str().c_str());
@@ -736,8 +756,7 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
         return env->NewStringUTF(err.str().c_str());
     }
 
-    // Response format:
-    // OK|appliedQ8|verifiedQ8|hasReadback|hwMin|hwMax|hwRes|uacLabel|hasBefore|beforeQ8|mode|diag
+    std::string modeStr = !detached ? "direct" : (useUsbReset == JNI_TRUE ? "reset" : "detach");
     std::ostringstream oss;
     oss << "OK|" << desiredQ8
         << "|" << (hasReadback ? verifiedQ8 : desiredQ8)
@@ -748,7 +767,7 @@ Java_com_example_libusbAndroidTest_MainActivity_applyNativeVolume(
         << "|" << target.uacLabel
         << "|" << (hasBefore ? 1 : 0)
         << "|" << beforeQ8
-        << "|" << (detached ? "detach" : "direct")
+        << "|" << modeStr
         << "|" << diag.str();
     return env->NewStringUTF(oss.str().c_str());
 }

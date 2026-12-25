@@ -46,6 +46,7 @@ public class MainActivity extends AppCompatActivity {
     private static final String PREFS_NAME = "usbDacPrefs";
     private static final String KEY_AUTO_APPLY = "autoApply";
     private static final String KEY_QUIT_AFTER_APPLY = "quitAfterApply";
+    private static final String KEY_USE_USB_RESET = "useUsbReset";
     private static final String KEY_LAST_CRASH = "lastCrash";
     private static final int REQUEST_RECORD_AUDIO = 1;
     private static final int APPLE_VENDOR_ID = 0x05AC;
@@ -129,8 +130,8 @@ public class MainActivity extends AppCompatActivity {
     };
 
     public native String inspectNativeDevice(int fileDescriptor, byte[] rawDescriptors);
-    public native String readNativeVolume(int fileDescriptor, byte[] rawDescriptors);
-    public native String applyNativeVolume(int fileDescriptor, byte[] rawDescriptors, int targetVolumeQ8);
+    public native String readNativeVolume(int fileDescriptor, byte[] rawDescriptors, boolean useUsbReset);
+    public native String applyNativeVolume(int fileDescriptor, byte[] rawDescriptors, int targetVolumeQ8, boolean useUsbReset);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -164,7 +165,9 @@ public class MainActivity extends AppCompatActivity {
 
         setupUiControls();
         showLastCrashIfAny();
-        appendDiag("App v2.6 (Max Boost 007F) | Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ") | " + Build.MODEL);
+        appendDiag("App v2.7 (Max Boost 007F) | Android " + Build.VERSION.RELEASE
+                + " (API " + Build.VERSION.SDK_INT + ") | " + Build.MANUFACTURER + " " + Build.MODEL
+                + " | usbReset=" + binding.usbResetSwitch.isChecked());
         if (!ensureNativeLoaded()) {
             appendDiag("NATIVE LOAD FAILED: " + nativeLoadError);
             updateStatus("Error: Native library failed to load");
@@ -251,9 +254,11 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void setupUiControls() {
+        boolean defaultUsbReset = "samsung".equalsIgnoreCase(Build.MANUFACTURER);
         binding.autoApplySwitch.setChecked(prefs.getBoolean(KEY_AUTO_APPLY, true));
         binding.quitAfterApplySwitch.setChecked(prefs.getBoolean(KEY_QUIT_AFTER_APPLY, false));
         binding.quitAfterApplySwitch.setEnabled(binding.autoApplySwitch.isChecked());
+        binding.usbResetSwitch.setChecked(prefs.getBoolean(KEY_USE_USB_RESET, defaultUsbReset));
 
         binding.applyButton.setEnabled(false);
         binding.applyButton.setOnClickListener(v -> {
@@ -284,6 +289,9 @@ public class MainActivity extends AppCompatActivity {
 
         binding.quitAfterApplySwitch.setOnCheckedChangeListener((buttonView, isChecked) ->
                 prefs.edit().putBoolean(KEY_QUIT_AFTER_APPLY, isChecked).apply());
+
+        binding.usbResetSwitch.setOnCheckedChangeListener((buttonView, isChecked) ->
+                prefs.edit().putBoolean(KEY_USE_USB_RESET, isChecked).apply());
 
         binding.recordPermissionButton.setOnClickListener(v ->
                 ActivityCompat.requestPermissions(
@@ -532,6 +540,7 @@ public class MainActivity extends AppCompatActivity {
         binding.applyButton.setEnabled(false);
         binding.readVolumeButton.setEnabled(false);
         updateStatus("Status: Reading current DAC volume…");
+        final boolean useUsbReset = binding.usbResetSwitch.isChecked();
 
         usbExecutor.execute(() -> {
             UsbDeviceConnection connection = null;
@@ -543,7 +552,7 @@ public class MainActivity extends AppCompatActivity {
                 } else {
                     int fd = connection.getFileDescriptor();
                     byte[] raw = connection.getRawDescriptors();
-                    readResult = readNativeVolume(fd, raw);
+                    readResult = readNativeVolume(fd, raw, useUsbReset);
                 }
             } catch (Throwable t) {
                 Log.e(TAG, "USB read error", t);
@@ -599,6 +608,7 @@ public class MainActivity extends AppCompatActivity {
         binding.applyButton.setEnabled(false);
         binding.readVolumeButton.setEnabled(false);
         updateStatus("Status: Applying Max Boost (007F)…");
+        final boolean useUsbReset = binding.usbResetSwitch.isChecked();
 
         usbExecutor.execute(() -> {
             UsbDeviceConnection connection = null;
@@ -610,8 +620,8 @@ public class MainActivity extends AppCompatActivity {
                 } else {
                     int fd = connection.getFileDescriptor();
                     byte[] raw = connection.getRawDescriptors();
-                    appendDiag("Applying Max Boost (007F / targetQ8=" + MAX_BOOST_Q8 + ") fd=" + fd);
-                    applyResult = applyNativeVolume(fd, raw, MAX_BOOST_Q8);
+                    appendDiag("Applying Max Boost (007F / targetQ8=" + MAX_BOOST_Q8 + ", reset=" + useUsbReset + ") fd=" + fd);
+                    applyResult = applyNativeVolume(fd, raw, MAX_BOOST_Q8, useUsbReset);
                 }
             } catch (Throwable t) {
                 Log.e(TAG, "USB apply error", t);

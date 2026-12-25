@@ -162,6 +162,13 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="4dp"
                         android:text="Close automatically after USB plug-in apply" />
+
+                    <com.google.android.material.materialswitch.MaterialSwitch
+                        android:id="@+id/usb_reset_switch"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:text="Use USB Reset handoff (fixes silent audio on Samsung)" />
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 

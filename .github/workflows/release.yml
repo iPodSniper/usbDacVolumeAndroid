@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing or new release tag to attach the APK to (e.g. v2.6)'
+        description: 'Existing or new release tag to attach the APK to (e.g. v2.7)'
         required: false
-        default: 'v2.6'
+        default: 'v2.7'
         type: string
 
 permissions:
