@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing or new release tag to attach the APK to (e.g. v2.9)'
+        description: 'Existing or new release tag to attach the APK to (e.g. v3.0)'
         required: false
-        default: 'v2.9'
+        default: 'v3.0'
         type: string
 
 permissions:
@@ -55,7 +55,7 @@ jobs:
           BUILD_TOOLS="$ANDROID_HOME/build-tools/36.0.0"
           UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
           ALIGNED_APK="app/build/outputs/apk/release/aligned.apk"
-          OUT_APK="usbDacVolume-android16-razrfold.apk"
+          OUT_APK="usbDacVolume.apk"
 
           # Verify 16 KB ELF LOAD alignment on arm64-v8a native library
           mkdir -p /tmp/so_check
@@ -102,8 +102,8 @@ jobs:
       - name: Upload APK build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: usbDacVolume-android16-razrfold-apk
-          path: usbDacVolume-android16-razrfold.apk
+          name: usbDacVolume-apk
+          path: usbDacVolume.apk
 
       - name: Attach APK to GitHub Release
         env:
@@ -123,9 +123,9 @@ jobs:
           fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" usbDacVolume-android16-razrfold.apk --clobber
+            gh release upload "$TAG" usbDacVolume.apk --clobber
           else
-            gh release create "$TAG" usbDacVolume-android16-razrfold.apk \
+            gh release create "$TAG" usbDacVolume.apk \
               --title "$TAG" \
               --generate-notes
           fi

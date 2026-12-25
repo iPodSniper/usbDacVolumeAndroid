@@ -15,12 +15,8 @@ import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
 import android.hardware.usb.UsbInterface;
 import android.hardware.usb.UsbManager;
-import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
-import android.media.AudioFocusRequest;
-import android.media.AudioFormat;
 import android.media.AudioManager;
-import android.media.AudioTrack;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
@@ -43,7 +39,6 @@ import com.example.libusbAndroidTest.databinding.ActivityMainBinding;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -54,8 +49,6 @@ public class MainActivity extends AppCompatActivity {
     private static final String PREFS_NAME = "usbDacPrefs";
     private static final String KEY_AUTO_APPLY = "autoApply";
     private static final String KEY_QUIT_AFTER_APPLY = "quitAfterApply";
-    private static final String KEY_ROUTE_BOUNCE = "routeBounce";
-    private static final String KEY_USE_USB_RESET = "useUsbReset";
     private static final String KEY_LAST_CRASH = "lastCrash";
     private static final int REQUEST_RECORD_AUDIO = 1;
     private static final int APPLE_VENDOR_ID = 0x05AC;
@@ -193,10 +186,8 @@ public class MainActivity extends AppCompatActivity {
 
         setupUiControls();
         showLastCrashIfAny();
-        appendDiag("App v2.9 (Max Boost 007F) | Android " + Build.VERSION.RELEASE
-                + " (API " + Build.VERSION.SDK_INT + ") | " + Build.MANUFACTURER + " " + Build.MODEL
-                + " | routeBounce=" + binding.routeBounceSwitch.isChecked()
-                + " | usbReset=" + binding.usbResetSwitch.isChecked());
+        appendDiag("App v3.0 (Max Boost 007F) | Android " + Build.VERSION.RELEASE
+                + " (API " + Build.VERSION.SDK_INT + ") | " + Build.MANUFACTURER + " " + Build.MODEL);
         if (!ensureNativeLoaded()) {
             appendDiag("NATIVE LOAD FAILED: " + nativeLoadError);
             updateStatus("Error: Native library failed to load");
@@ -285,12 +276,9 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void setupUiControls() {
-        boolean defaultRouteBounce = "samsung".equalsIgnoreCase(Build.MANUFACTURER);
         binding.autoApplySwitch.setChecked(prefs.getBoolean(KEY_AUTO_APPLY, true));
         binding.quitAfterApplySwitch.setChecked(prefs.getBoolean(KEY_QUIT_AFTER_APPLY, false));
         binding.quitAfterApplySwitch.setEnabled(binding.autoApplySwitch.isChecked());
-        binding.routeBounceSwitch.setChecked(prefs.getBoolean(KEY_ROUTE_BOUNCE, defaultRouteBounce));
-        binding.usbResetSwitch.setChecked(prefs.getBoolean(KEY_USE_USB_RESET, false));
 
         binding.applyButton.setEnabled(false);
         binding.applyButton.setOnClickListener(v -> {
@@ -321,12 +309,6 @@ public class MainActivity extends AppCompatActivity {
 
         binding.quitAfterApplySwitch.setOnCheckedChangeListener((buttonView, isChecked) ->
                 prefs.edit().putBoolean(KEY_QUIT_AFTER_APPLY, isChecked).apply());
-
-        binding.routeBounceSwitch.setOnCheckedChangeListener((buttonView, isChecked) ->
-                prefs.edit().putBoolean(KEY_ROUTE_BOUNCE, isChecked).apply());
-
-        binding.usbResetSwitch.setOnCheckedChangeListener((buttonView, isChecked) ->
-                prefs.edit().putBoolean(KEY_USE_USB_RESET, isChecked).apply());
 
         binding.recordPermissionButton.setOnClickListener(v ->
                 ActivityCompat.requestPermissions(
@@ -655,116 +637,6 @@ public class MainActivity extends AppCompatActivity {
         return "none(types=" + allSb + ")";
     }
 
-    @Nullable
-    private AudioFocusRequest prepareAudioRouteForUsb() {
-        if (audioManager == null) {
-            return null;
-        }
-        AudioFocusRequest focusReq = null;
-        try {
-            AudioAttributes attrs = new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build();
-            focusReq = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-                    .setAudioAttributes(attrs)
-                    .setOnAudioFocusChangeListener(focusChange -> {
-                    })
-                    .build();
-            int focusRes = audioManager.requestAudioFocus(focusReq);
-            audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
-
-            String commResult = "n/a";
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                List<AudioDeviceInfo> commDevs = audioManager.getAvailableCommunicationDevices();
-                AudioDeviceInfo speaker = null;
-                for (AudioDeviceInfo dev : commDevs) {
-                    if (dev.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
-                        speaker = dev;
-                        break;
-                    }
-                }
-                if (speaker != null) {
-                    boolean setOk = audioManager.setCommunicationDevice(speaker);
-                    commResult = "spk(id=" + speaker.getId() + ",ok=" + setOk + ")";
-                } else {
-                    commResult = "noSpk";
-                }
-            }
-            appendDiag("Route bounce PRE: focus=" + focusRes + " mode=" + audioManager.getMode()
-                    + " comm=" + commResult);
-            SystemClock.sleep(350);
-        } catch (Throwable t) {
-            appendDiag("Route bounce PRE err: " + t.getClass().getSimpleName() + ": " + t.getMessage());
-        }
-        return focusReq;
-    }
-
-    private void restoreAudioRouteAfterUsb(@Nullable AudioFocusRequest focusReq) {
-        if (audioManager == null) {
-            return;
-        }
-        try {
-            SystemClock.sleep(450);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                audioManager.clearCommunicationDevice();
-            }
-            audioManager.setMode(AudioManager.MODE_NORMAL);
-            if (focusReq != null) {
-                audioManager.abandonAudioFocusRequest(focusReq);
-            }
-
-            // Kick AudioFlinger / HAL with a short silent AudioTrack routed to the USB headset
-            AudioDeviceInfo usbOut = findUsbAudioOutput();
-            String kickInfo = "noUsbOut";
-            if (usbOut != null) {
-                AudioTrack track = null;
-                try {
-                    int sampleRate = 48000;
-                    int minBuf = AudioTrack.getMinBufferSize(
-                            sampleRate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-                    int framesBytes = Math.max(minBuf, sampleRate * 4 / 10); // ~100ms
-                    AudioAttributes attrs = new AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build();
-                    AudioFormat fmt = new AudioFormat.Builder()
-                            .setSampleRate(sampleRate)
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                            .build();
-                    track = new AudioTrack.Builder()
-                            .setAudioAttributes(attrs)
-                            .setAudioFormat(fmt)
-                            .setTransferMode(AudioTrack.MODE_STREAM)
-                            .setBufferSizeInBytes(framesBytes)
-                            .build();
-                    boolean prefOk = track.setPreferredDevice(usbOut);
-                    byte[] silence = new byte[framesBytes];
-                    track.play();
-                    int written = track.write(silence, 0, silence.length);
-                    SystemClock.sleep(100);
-                    AudioDeviceInfo routed = track.getRoutedDevice();
-                    kickInfo = "pref=" + prefOk + ",wr=" + written
-                            + ",routed=" + (routed != null ? (routed.getType() + ":" + routed.getId() + ":" + routed.getAddress()) : "null");
-                    track.stop();
-                } catch (Throwable tt) {
-                    kickInfo = "err:" + tt.getClass().getSimpleName() + ":" + tt.getMessage();
-                } finally {
-                    if (track != null) {
-                        try {
-                            track.release();
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                }
-            }
-            appendDiag("Route bounce POST: mode=" + audioManager.getMode() + " kick=" + kickInfo);
-        } catch (Throwable t) {
-            appendDiag("Route bounce POST err: " + t.getClass().getSimpleName() + ": " + t.getMessage());
-        }
-    }
-
     private void readVolumeFromDevice(@NonNull UsbDevice device) {
         if (usbOpInFlight) {
             return;
@@ -782,24 +654,18 @@ public class MainActivity extends AppCompatActivity {
         binding.applyButton.setEnabled(false);
         binding.readVolumeButton.setEnabled(false);
         updateStatus("Status: Reading current DAC volume…");
-        final boolean useUsbReset = binding.usbResetSwitch.isChecked();
-        final boolean doRouteBounce = binding.routeBounceSwitch.isChecked();
 
         usbExecutor.execute(() -> {
             UsbDeviceConnection connection = null;
-            AudioFocusRequest focusReq = null;
             String readResult;
             try {
-                if (doRouteBounce) {
-                    focusReq = prepareAudioRouteForUsb();
-                }
                 connection = usbManager.openDevice(device);
                 if (connection == null) {
                     readResult = "ERR|openDevice() returned null";
                 } else {
                     int fd = connection.getFileDescriptor();
                     byte[] raw = connection.getRawDescriptors();
-                    readResult = readNativeVolume(fd, raw, useUsbReset);
+                    readResult = readNativeVolume(fd, raw, false);
                 }
             } catch (Throwable t) {
                 Log.e(TAG, "USB read error", t);
@@ -810,9 +676,6 @@ public class MainActivity extends AppCompatActivity {
                         connection.close();
                     } catch (Throwable ignored) {
                     }
-                }
-                if (doRouteBounce) {
-                    restoreAudioRouteAfterUsb(focusReq);
                 }
             }
 
@@ -858,18 +721,12 @@ public class MainActivity extends AppCompatActivity {
         binding.applyButton.setEnabled(false);
         binding.readVolumeButton.setEnabled(false);
         updateStatus(isRecovery ? "Status: Recovering USB audio (007F)…" : "Status: Applying Max Boost (007F)…");
-        final boolean useUsbReset = binding.usbResetSwitch.isChecked();
-        final boolean doRouteBounce = binding.routeBounceSwitch.isChecked();
         final int opGen = attachGeneration;
 
         usbExecutor.execute(() -> {
             UsbDeviceConnection connection = null;
-            AudioFocusRequest focusReq = null;
             String applyResult;
             try {
-                if (doRouteBounce) {
-                    focusReq = prepareAudioRouteForUsb();
-                }
                 connection = usbManager.openDevice(device);
                 if (connection == null) {
                     applyResult = "ERR|openDevice() returned null — grant Microphone permission and retry";
@@ -877,9 +734,8 @@ public class MainActivity extends AppCompatActivity {
                     int fd = connection.getFileDescriptor();
                     byte[] raw = connection.getRawDescriptors();
                     appendDiag((isRecovery ? "Recovery: " : "")
-                            + "Applying Max Boost (007F / targetQ8=" + MAX_BOOST_Q8
-                            + ", routeBounce=" + doRouteBounce + ", reset=" + useUsbReset + ") fd=" + fd);
-                    applyResult = applyNativeVolume(fd, raw, MAX_BOOST_Q8, useUsbReset);
+                            + "Applying Max Boost (007F / targetQ8=" + MAX_BOOST_Q8 + ") fd=" + fd);
+                    applyResult = applyNativeVolume(fd, raw, MAX_BOOST_Q8, false);
                 }
             } catch (Throwable t) {
                 Log.e(TAG, "USB apply error", t);
@@ -890,9 +746,6 @@ public class MainActivity extends AppCompatActivity {
                         connection.close();
                     } catch (Throwable ignored) {
                     }
-                }
-                if (doRouteBounce) {
-                    restoreAudioRouteAfterUsb(focusReq);
                 }
             }
 

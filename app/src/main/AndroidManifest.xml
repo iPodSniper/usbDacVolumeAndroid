@@ -3,8 +3,6 @@
 
     <!-- Required on Android 10+ to auto-launch on USB_DEVICE_ATTACHED for USB DACs with a mic interface (like the Apple USB-C adapter) -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <!-- Normal permission used to bounce audio routing off USB before detaching snd-usb-audio on Samsung Android 17 -->
-    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
     <uses-feature
         android:name="android.hardware.usb.host"
